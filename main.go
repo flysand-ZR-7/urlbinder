@@ -1,0 +1,224 @@
+// urlbinder extracts endpoints and files from JS, HTML, source maps, robots.txt,
+// and sitemap.xml, then binds each to a canonical full URL within strict scope.
+package main
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/flysand-ZR-7/urlbinder/internal/crawler"
+	"github.com/flysand-ZR-7/urlbinder/internal/output"
+	"github.com/flysand-ZR-7/urlbinder/internal/scope"
+)
+
+// Version is set at build time via -ldflags "-X main.Version=...".
+var Version = "2.0.0"
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, "; ") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func main() {
+	var (
+		one                = flag.String("u", "", "single target URL (JS or HTML)")
+		list               = flag.String("l", "", "file with one URL per line (use '-' for stdin)")
+		outFile            = flag.String("o", "", "save output to file")
+		depth              = flag.Int("d", 0, "follow discovered in-scope JS N levels deep")
+		threads            = flag.Int("c", 5, "concurrent requests")
+		rate               = flag.Int("rl", 10, "max requests per second (0 = unlimited)")
+		timeout            = flag.Duration("timeout", 20*time.Second, "per-request HTTP timeout")
+		maxSizeMB          = flag.Int64("max-size", 30, "max response body size in MiB")
+		base               = flag.String("base", "", "base URL for relative API paths like api/v1/x")
+		proxyURL           = flag.String("proxy", "", "HTTP/SOCKS proxy URL (e.g. http://127.0.0.1:8080)")
+		userAgent          = flag.String("ua", "urlbinder/"+Version, "custom User-Agent header")
+		silent             = flag.Bool("silent", false, "print only bound URLs (clean for piping)")
+		jsonl              = flag.Bool("jsonl", false, "output JSON Lines with source, category, and metadata")
+		tags               = flag.Bool("tags", false, "display category tags next to bound URLs")
+		catFilter          = flag.String("cat", "", "filter output by comma-separated categories (api,js,sourcemap,config,asset,document,url,other)")
+		onlyInScope        = flag.Bool("in-scope", false, "emit only in-scope bound URLs")
+		insecure           = flag.Bool("k", false, "skip TLS certificate verification")
+		allowSubs          = flag.Bool("subs", false, "include subdomains of target hosts in scope")
+		allowOOSRedirects  = flag.Bool("follow-oos", false, "allow redirects to out-of-scope hosts (headers still stripped)")
+		extraScope         = flag.String("scope", "", "additional in-scope hosts (comma-separated)")
+		headerHosts        = flag.String("header-host", "", "bind plain -H headers to these comma-separated hosts")
+		allowGlobalHeaders = flag.Bool("allow-global-headers", false, "allow sending sensitive -H headers to multiple hosts")
+		sourceMaps         = flag.Bool("sourcemaps", false, "fetch and parse discovered in-scope .map source maps")
+		robots             = flag.Bool("robots", false, "fetch robots.txt and sitemap.xml for in-scope origins")
+		probe              = flag.Bool("probe", false, "probe discovered in-scope URLs for live HTTP status codes")
+		verbose            = flag.Bool("v", false, "verbose diagnostics on stderr")
+		showVersion        = flag.Bool("version", false, "print version and exit")
+		hdrs               multiFlag
+	)
+	flag.Var(&hdrs, "H", "custom header 'Name: value' or host-bound 'host.tld|Name: value' (repeatable)")
+
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "urlbinder v%s — extract JS/HTML endpoints & bind to canonical URLs\n\n", Version)
+		fmt.Fprintf(os.Stderr, "Usage:\n")
+		fmt.Fprintf(os.Stderr, "  urlbinder -u https://target.tld/app/assets/index.js\n")
+		fmt.Fprintf(os.Stderr, "  urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt\n")
+		fmt.Fprintf(os.Stderr, "  cat urls.txt | urlbinder -silent | httpx -sc -cl\n\n")
+		fmt.Fprintf(os.Stderr, "Flags:\n")
+		flag.PrintDefaults()
+	}
+
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("urlbinder v%s\n", Version)
+		return
+	}
+
+	cats, err := output.ParseCategories(*catFilter)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+		os.Exit(1)
+	}
+
+	targets, err := readTargets(*one, *list, os.Stdin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+		os.Exit(1)
+	}
+	if len(targets) == 0 {
+		flag.Usage()
+		os.Exit(1)
+	}
+
+	pol, err := scope.NewPolicy(scope.Config{
+		TargetURLs:         targets,
+		ExtraScopeHosts:    splitCSV(*extraScope),
+		AllowSubdomains:    *allowSubs,
+		AllowOOSRedirects:  *allowOOSRedirects,
+		RawHeaders:         hdrs,
+		HeaderHosts:        splitCSV(*headerHosts),
+		AllowGlobalHeaders: *allowGlobalHeaders,
+		UserAgent:          *userAgent,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+		os.Exit(1)
+	}
+
+	maxBytes := *maxSizeMB << 20
+	if maxBytes <= 0 {
+		maxBytes = 30 << 20
+	}
+
+	cr, err := crawler.New(crawler.Config{
+		Policy:       pol,
+		Depth:        *depth,
+		Threads:      *threads,
+		RateLimit:    *rate,
+		Timeout:      *timeout,
+		MaxBodyBytes: maxBytes,
+		BaseURL:      *base,
+		Insecure:     *insecure,
+		ProxyURL:     *proxyURL,
+		SourceMaps:   *sourceMaps,
+		Robots:       *robots,
+		Probe:        *probe,
+		Silent:       *silent,
+		Verbose:      *verbose,
+		ErrWriter:    os.Stderr,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+		os.Exit(1)
+	}
+	defer cr.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res := cr.Run(ctx, targets)
+
+	if err := output.Write(os.Stdout, res.RawPaths, res.Findings, output.Options{
+		Silent:      *silent,
+		JSONL:       *jsonl,
+		OutFile:     *outFile,
+		Categories:  cats,
+		OnlyInScope: *onlyInScope,
+		ShowTags:    *tags,
+		Probed:      *probe,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func readTargets(one, list string, stdin *os.File) ([]string, error) {
+	var targets []string
+	if strings.TrimSpace(one) != "" {
+		targets = append(targets, strings.TrimSpace(one))
+	}
+	if list != "" {
+		var r io.Reader
+		if list == "-" {
+			r = stdin
+		} else {
+			f, err := os.Open(list)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			r = f
+		}
+		lines, err := scanLines(r)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, lines...)
+	}
+
+	// Automatically read from stdin if no -u/-l supplied and stdin is piped.
+	if len(targets) == 0 && stdin != nil {
+		if fi, err := stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+			lines, err := scanLines(stdin)
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, lines...)
+		}
+	}
+
+	return targets, nil
+}
+
+func scanLines(r io.Reader) ([]string, error) {
+	var out []string
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}

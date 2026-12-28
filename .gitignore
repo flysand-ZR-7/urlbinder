@@ -1,0 +1,11 @@
+# Compiled binaries
+urlbinder
+urlbinder.exe
+*.exe
+*.out
+*.test
+
+# Coverage & local outputs
+coverage.out
+bound.txt
+*.jsonl

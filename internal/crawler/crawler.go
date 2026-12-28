@@ -1,0 +1,536 @@
+// Package crawler fetches targets concurrently with rate limiting, strict scope
+// enforcement, recursive JS/source-map discovery, robots/sitemap harvesting,
+// and optional in-scope live status probing.
+package crawler
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/flysand-ZR-7/urlbinder/internal/binder"
+	"github.com/flysand-ZR-7/urlbinder/internal/extractor"
+	"github.com/flysand-ZR-7/urlbinder/internal/filter"
+	"github.com/flysand-ZR-7/urlbinder/internal/output"
+	"github.com/flysand-ZR-7/urlbinder/internal/scope"
+)
+
+const maxSitemapsPerRun = 20
+
+// Config controls crawler execution.
+type Config struct {
+	Policy       *scope.Policy
+	Depth        int
+	Threads      int
+	RateLimit    int // requests per second (0 = unlimited)
+	Timeout      time.Duration
+	MaxBodyBytes int64
+	BaseURL      string
+	Insecure     bool
+	ProxyURL     string
+	SourceMaps   bool
+	Robots       bool
+	Probe        bool
+	Silent       bool
+	Verbose      bool
+	ErrWriter    io.Writer
+}
+
+// RunResult holds all deduplicated raw paths and bound findings from a run.
+type RunResult struct {
+	RawPaths []string
+	Findings []output.Finding
+}
+
+// Crawler executes bounded HTTP fetching, extraction, and probing.
+type Crawler struct {
+	cfg    Config
+	client *http.Client
+	tokens chan struct{}
+	stopRL func()
+}
+
+// New constructs a Crawler with a tuned HTTP transport, scope-enforced redirect
+// policy, and leak-free token-bucket rate limiter.
+func New(cfg Config) (*Crawler, error) {
+	if cfg.Threads < 1 {
+		cfg.Threads = 1
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 20 * time.Second
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = 30 << 20 // 30 MiB
+	}
+	if cfg.ErrWriter == nil {
+		cfg.ErrWriter = io.Discard
+	}
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: cfg.Insecure}
+	tr.MaxIdleConns = cfg.Threads * 2
+	tr.MaxIdleConnsPerHost = cfg.Threads
+	tr.MaxConnsPerHost = cfg.Threads
+
+	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		pu, err := url.Parse(strings.TrimSpace(cfg.ProxyURL))
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL %q: %w", cfg.ProxyURL, err)
+		}
+		tr.Proxy = http.ProxyURL(pu)
+	}
+
+	client := &http.Client{
+		Timeout:       cfg.Timeout,
+		Transport:     tr,
+		CheckRedirect: cfg.Policy.CheckRedirect,
+	}
+
+	c := &Crawler{
+		cfg:    cfg,
+		client: client,
+		stopRL: func() {},
+	}
+
+	if cfg.RateLimit > 0 {
+		interval := time.Second / time.Duration(cfg.RateLimit)
+		if interval <= 0 {
+			interval = time.Nanosecond
+		}
+		tokens := make(chan struct{}, 1)
+		tokens <- struct{}{} // allow first request immediately
+		ticker := time.NewTicker(interval)
+		done := make(chan struct{})
+		var once sync.Once
+		go func() {
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					select {
+					case tokens <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+		c.tokens = tokens
+		c.stopRL = func() {
+			once.Do(func() { close(done) })
+		}
+	}
+
+	return c, nil
+}
+
+// Close releases background rate-limiter resources and idle HTTP connections.
+func (c *Crawler) Close() {
+	c.stopRL()
+	if tr, ok := c.client.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (c *Crawler) waitRate(ctx context.Context) error {
+	if c.tokens == nil {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.tokens:
+		return nil
+	}
+}
+
+type fetchResponse struct {
+	body        []byte
+	contentType string
+	finalURL    *url.URL
+	headers     http.Header
+	truncated   bool
+}
+
+func (c *Crawler) fetch(ctx context.Context, rawURL string) (*fetchResponse, error) {
+	if err := c.waitRate(ctx); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.cfg.Policy.ApplyHeaders(req)
+
+	res, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode >= 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+	}
+
+	limited := io.LimitReader(res.Body, c.cfg.MaxBodyBytes+1)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	truncated := false
+	if int64(len(body)) > c.cfg.MaxBodyBytes {
+		body = body[:c.cfg.MaxBodyBytes]
+		truncated = true
+	}
+
+	return &fetchResponse{
+		body:        body,
+		contentType: res.Header.Get("Content-Type"),
+		finalURL:    res.Request.URL,
+		headers:     res.Header.Clone(),
+		truncated:   truncated,
+	}, nil
+}
+
+// Run fetches all seed targets, recursively follows in-scope JS (up to Depth),
+// optionally harvests source maps and robots.txt/sitemap.xml, and optionally
+// probes discovered in-scope URLs for live HTTP status codes.
+func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
+	var (
+		mu              sync.Mutex
+		paths           []string
+		findings        []output.Finding
+		seenPath        = make(map[string]bool)
+		seenFull        = make(map[string]bool)
+		seenCrawl       = make(map[string]bool)
+		seenSourceMap   = make(map[string]bool)
+		seenSitemap     = make(map[string]bool)
+		sitemapCount    = 0
+		queue           []string
+		extraQueue      []string
+		originsForRobot = make(map[string]bool)
+	)
+
+	for _, raw := range seeds {
+		clean := binder.StripFragment(strings.TrimSpace(raw))
+		if clean == "" {
+			continue
+		}
+		u, err := url.Parse(clean)
+		if err != nil || !c.cfg.Policy.InScope(u) {
+			c.logErr("[!] skipping invalid or out-of-scope target: %s\n", raw)
+			continue
+		}
+		if !seenCrawl[clean] {
+			seenCrawl[clean] = true
+			queue = append(queue, clean)
+		}
+		if c.cfg.Robots {
+			orig := binder.CanonicalOrigin(u)
+			if !originsForRobot[orig] {
+				originsForRobot[orig] = true
+				robotsURL := orig + "/robots.txt"
+				if !seenCrawl[robotsURL] {
+					seenCrawl[robotsURL] = true
+					extraQueue = append(extraQueue, robotsURL)
+				}
+			}
+		}
+	}
+
+	recordPath := func(raw string, src *url.URL, docBase, assetBase *url.URL, forceCategory filter.Category) (string, bool) {
+		norm := filter.Normalize(raw)
+		if !filter.IsEndpoint(norm) {
+			return "", false
+		}
+		if !seenPath[norm] {
+			seenPath[norm] = true
+			paths = append(paths, norm)
+		}
+		full := binder.Bind(src, norm, binder.Options{
+			BaseURL:   c.cfg.BaseURL,
+			DocBase:   docBase,
+			AssetBase: assetBase,
+		})
+		if seenFull[full] {
+			return full, false
+		}
+		seenFull[full] = true
+
+		cat := forceCategory
+		if cat == "" {
+			cat = filter.Classify(full)
+			if cat == filter.CategoryOther || cat == filter.CategoryURL {
+				if pCat := filter.Classify(norm); pCat != filter.CategoryOther && pCat != filter.CategoryURL {
+					cat = pCat
+				}
+			}
+		}
+		inScope := false
+		if u, err := url.Parse(full); err == nil {
+			inScope = c.cfg.Policy.InScope(u)
+		}
+		findings = append(findings, output.Finding{
+			URL:      full,
+			RawPath:  norm,
+			Source:   src.String(),
+			Category: cat,
+			InScope:  inScope,
+		})
+		return full, true
+	}
+
+	processBatch := func(targets []string, allowNextJS bool) (nextJS []string, nextAux []string) {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, c.cfg.Threads)
+	batchLoop:
+		for _, target := range targets {
+			if ctx.Err() != nil {
+				break batchLoop
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break batchLoop
+			}
+			wg.Add(1)
+			go func(target string) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+
+				resp, err := c.fetch(ctx, target)
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						c.logErr("[!] %s: %v\n", target, err)
+					}
+					return
+				}
+				if resp.truncated && c.cfg.Verbose {
+					c.logErr("[*] %s: response truncated at %d bytes\n", target, c.cfg.MaxBodyBytes)
+				}
+
+				ext := extractor.Extract(resp.body, resp.contentType, resp.finalURL)
+				headerMaps := extractor.SourceMapHeaders(resp.headers)
+				allMaps := append(ext.SourceMaps, headerMaps...)
+
+				mu.Lock()
+				defer mu.Unlock()
+
+				for _, p := range ext.Paths {
+					full, _ := recordPath(p, resp.finalURL, ext.DocBase, ext.AssetBase, "")
+					if full == "" || !allowNextJS {
+						continue
+					}
+					if shouldCrawlJS(full, c.cfg.Policy) {
+						crawlURL := binder.StripFragment(full)
+						if !seenCrawl[crawlURL] {
+							seenCrawl[crawlURL] = true
+							nextJS = append(nextJS, crawlURL)
+						}
+					}
+				}
+
+				// Queue discovered source maps when -sourcemaps is enabled.
+				for _, sm := range allMaps {
+					smFull := binder.Bind(resp.finalURL, sm, binder.Options{
+						BaseURL:   c.cfg.BaseURL,
+						DocBase:   ext.DocBase,
+						AssetBase: ext.AssetBase,
+					})
+					if smFull == "" || strings.Contains(smFull, "{param}") {
+						continue
+					}
+					recordPath(sm, resp.finalURL, ext.DocBase, ext.AssetBase, filter.CategorySourceMap)
+					if c.cfg.SourceMaps {
+						u, err := url.Parse(smFull)
+						crawlSM := binder.StripFragment(smFull)
+						if err == nil && c.cfg.Policy.InScope(u) && !seenSourceMap[crawlSM] && !seenCrawl[crawlSM] {
+							seenSourceMap[crawlSM] = true
+							seenCrawl[crawlSM] = true
+							nextAux = append(nextAux, crawlSM)
+						}
+					}
+				}
+
+				// Queue discovered sitemaps when -robots is enabled.
+				if c.cfg.Robots {
+					for _, sm := range ext.Sitemaps {
+						smFull := binder.Bind(resp.finalURL, sm, binder.Options{})
+						u, err := url.Parse(smFull)
+						crawlSM := binder.StripFragment(smFull)
+						if err == nil && c.cfg.Policy.InScope(u) && !seenSitemap[crawlSM] && !seenCrawl[crawlSM] && sitemapCount < maxSitemapsPerRun {
+							seenSitemap[crawlSM] = true
+							seenCrawl[crawlSM] = true
+							sitemapCount++
+							nextAux = append(nextAux, crawlSM)
+						}
+					}
+				}
+			}(target)
+		}
+		wg.Wait()
+		return nextJS, nextAux
+	}
+
+	// Main depth-limited crawl loop.
+	var auxPending []string
+	auxPending = append(auxPending, extraQueue...)
+
+	for level := 0; level <= c.cfg.Depth && len(queue) > 0; level++ {
+		if ctx.Err() != nil {
+			break
+		}
+		nextJS, nextAux := processBatch(queue, level < c.cfg.Depth)
+		queue = nextJS
+		auxPending = append(auxPending, nextAux...)
+	}
+
+	// Process auxiliary fetches (robots.txt, sitemaps, source maps) up to 3 hops
+	// (e.g. robots.txt -> sitemap index -> child sitemap).
+	for hop := 0; hop < 3 && len(auxPending) > 0; hop++ {
+		if ctx.Err() != nil {
+			break
+		}
+		_, nextAux := processBatch(auxPending, false)
+		auxPending = nextAux
+	}
+
+	// If -robots was enabled and no sitemap was declared in robots.txt, try
+	// /sitemap.xml once per origin.
+	if c.cfg.Robots && ctx.Err() == nil {
+		var fallbackSitemaps []string
+		for orig := range originsForRobot {
+			smURL := orig + "/sitemap.xml"
+			if !seenSitemap[smURL] && !seenCrawl[smURL] && sitemapCount < maxSitemapsPerRun {
+				seenSitemap[smURL] = true
+				seenCrawl[smURL] = true
+				sitemapCount++
+				fallbackSitemaps = append(fallbackSitemaps, smURL)
+			}
+		}
+		if len(fallbackSitemaps) > 0 {
+			_, more := processBatch(fallbackSitemaps, false)
+			if len(more) > 0 && ctx.Err() == nil {
+				processBatch(more, false)
+			}
+		}
+	}
+
+	// Optional live status check on discovered in-scope URLs.
+	if c.cfg.Probe && ctx.Err() == nil && len(findings) > 0 {
+		c.probeFindings(ctx, findings)
+	}
+
+	return RunResult{
+		RawPaths: paths,
+		Findings: findings,
+	}
+}
+
+func (c *Crawler) probeFindings(ctx context.Context, findings []output.Finding) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, c.cfg.Threads)
+
+probeLoop:
+	for i := range findings {
+		if ctx.Err() != nil {
+			break probeLoop
+		}
+		// Never probe out-of-scope URLs or unresolved template placeholders.
+		if !findings[i].InScope || strings.Contains(findings[i].URL, "{param}") {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break probeLoop
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			status, cl, ct, err := c.probeOne(ctx, findings[idx].URL)
+			if err != nil {
+				return
+			}
+			findings[idx].Status = status
+			findings[idx].ContentLength = cl
+			findings[idx].ContentType = ct
+		}(i)
+	}
+	wg.Wait()
+}
+
+func (c *Crawler) probeOne(ctx context.Context, rawURL string) (int, int64, string, error) {
+	status, cl, ct, err := c.doProbe(ctx, http.MethodHead, rawURL)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+		return c.doProbe(ctx, http.MethodGet, rawURL)
+	}
+	return status, cl, ct, nil
+}
+
+func (c *Crawler) doProbe(ctx context.Context, method, rawURL string) (int, int64, string, error) {
+	if err := c.waitRate(ctx); err != nil {
+		return 0, 0, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	c.cfg.Policy.ApplyHeaders(req)
+
+	res, err := c.client.Do(req)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer res.Body.Close()
+
+	cl := res.ContentLength
+	if method == http.MethodGet && cl < 0 {
+		n, _ := io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
+		cl = n
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	}
+
+	ct := res.Header.Get("Content-Type")
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	return res.StatusCode, cl, ct, nil
+}
+
+func shouldCrawlJS(full string, pol *scope.Policy) bool {
+	if strings.Contains(full, "{param}") {
+		return false
+	}
+	u, err := url.Parse(full)
+	if err != nil || !pol.InScope(u) {
+		return false
+	}
+	p := strings.ToLower(u.Path)
+	return strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".mjs") || strings.HasSuffix(p, ".cjs")
+}
+
+func (c *Crawler) logErr(format string, args ...any) {
+	if c.cfg.Silent && !c.cfg.Verbose {
+		return
+	}
+	fmt.Fprintf(c.cfg.ErrWriter, format, args...)
+}

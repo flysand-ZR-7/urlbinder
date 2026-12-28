@@ -1,0 +1,109 @@
+package main
+
+import (
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/flysand-ZR-7/urlbinder/internal/binder"
+	"github.com/flysand-ZR-7/urlbinder/internal/extractor"
+	"github.com/flysand-ZR-7/urlbinder/internal/filter"
+)
+
+func runFixture(t *testing.T, fixturePath, srcURL, contentType, baseFlag string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", fixturePath))
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", fixturePath, err)
+	}
+	src, err := url.Parse(srcURL)
+	if err != nil {
+		t.Fatalf("url.Parse(%s): %v", srcURL, err)
+	}
+	ext := extractor.Extract(data, contentType, src)
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range ext.Paths {
+		norm := filter.Normalize(raw)
+		if !filter.IsEndpoint(norm) {
+			continue
+		}
+		full := binder.Bind(src, norm, binder.Options{
+			BaseURL:   baseFlag,
+			DocBase:   ext.DocBase,
+			AssetBase: ext.AssetBase,
+		})
+		if !seen[full] {
+			seen[full] = true
+			out = append(out, full)
+		}
+	}
+	return out
+}
+
+func TestSampleBundleFixtures(t *testing.T) {
+	t.Run("ViteBundle", func(t *testing.T) {
+		got := runFixture(t, "vite_bundle.js", "https://target.tld/app/assets/index.js", "application/javascript", "")
+		want := []string{
+			"https://target.tld/app/assets/vendor-9f2a1c.js",
+			"https://target.tld/app/assets/styles-88c1.css",
+			"https://target.tld/app/assets/logo.svg",
+			"https://target.tld/api/trips",
+			"https://target.tld/api/v1/trips/{param}",
+			"https://target.tld/api/v1/users",
+			"https://cdn.target.tld/static/widget.js",
+			"https://api.partner.tld/v2/status",
+		}
+		for _, w := range want {
+			if !slices.Contains(got, w) {
+				t.Errorf("Vite fixture missing %q\ngot: %v", w, got)
+			}
+		}
+		for _, bad := range []string{"https://target.tld/application/json", "https://target.tld/America/New_York"} {
+			if slices.Contains(got, bad) {
+				t.Errorf("Vite fixture leaked noise %q", bad)
+			}
+		}
+	})
+
+	t.Run("WebpackBundle", func(t *testing.T) {
+		got := runFixture(t, "webpack_bundle.js", "https://target.tld/static/app/bundle.js", "application/javascript", "")
+		want := []string{
+			"https://target.tld/static/app/",
+			"https://target.tld/static/app/chunks/dashboard.js",
+			"https://target.tld/api/v2/billing/{param}/invoices",
+			"https://target.tld/static/config/runtime.json",
+			"https://target.tld/internal/v1/health",
+		}
+		for _, w := range want {
+			if !slices.Contains(got, w) {
+				t.Errorf("Webpack fixture missing %q\ngot: %v", w, got)
+			}
+		}
+		if slices.Contains(got, "https://target.tld/node_modules/react-dom/client.js") {
+			t.Errorf("Webpack fixture leaked node_modules noise")
+		}
+	})
+
+	t.Run("HTMLWithBaseHref", func(t *testing.T) {
+		got := runFixture(t, "index.html", "https://target.tld/index.html", "text/html", "")
+		want := []string{
+			"https://target.tld/portal/assets/app.css",
+			"https://target.tld/portal/assets/index.js",
+			"https://target.tld/auth/login?next=/dashboard&mode=sso",
+			"https://target.tld/portal/settings/profile",
+			"https://target.tld/api/v1/export",
+			"https://target.tld/api/v1/session",
+		}
+		for _, w := range want {
+			if !slices.Contains(got, w) {
+				t.Errorf("HTML fixture missing %q\ngot: %v", w, got)
+			}
+		}
+		if slices.Contains(got, "https://target.tld/ignored/comment-path") {
+			t.Errorf("HTML fixture leaked commented link")
+		}
+	})
+}

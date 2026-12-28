@@ -1,0 +1,144 @@
+# urlbinder
+
+[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go)](https://go.dev/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](#installation)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**urlbinder** is a fast, zero-dependency Go recon CLI that extracts endpoints, routes, and asset references from JavaScript, HTML, Source Maps (`.map`), `robots.txt`, and `sitemap.xml`, then binds every discovered path into a canonical full URL—without minified-code noise or out-of-scope request leaks.
+
+> **Authorized Testing Only:** Only run `urlbinder` against targets and scopes you have explicit written permission to test.
+
+---
+
+## Key Features
+
+- **Real JS Lexer (Not Blind Regex):** Extracts string literals, template literals (`` `/api/v1/users/${id}` `` -> `/api/v1/users/{param}`), and simple `+` string concatenations (`"/api/" + "v1/" + "users"`, `"/users/" + id + "/settings"`, `e.p + "chunks/app.js"`), while accurately skipping comments and regex literals (including `.return / 2` property access edge cases).
+- **Noise-Free Filtering & Category Tagging:** Drops MIME types (while keeping real files like `image/logo.png`), timezones, date formats, numeric ratios, base64 blobs, `node_modules/` internals, XML namespaces, and pure `{param}` placeholders. Tags every finding as `api`, `js`, `sourcemap`, `config`, `asset`, `document`, `url`, or `other`.
+- **Smart URL Binding:** Respects HTML `<base href>`, Webpack `publicPath` (`__webpack_public_path__` / `e.p`), Vite/Webpack path overlaps (`assets/x.css` against `/app/assets/index.js` -> `/app/assets/x.css`), bare sibling filenames (even with `/` in query strings), `./` & `../` traversal, and `-base` overrides.
+- **Strict Scope & Credential Safety:**
+  - **Blocks out-of-scope redirects by default** (zero packets leave scope unless `-follow-oos` is explicitly passed).
+  - **Host-bound custom headers:** Automatically binds `-H` headers to single-host targets, supports per-host syntax (`-H "api.target.tld|Authorization: Bearer ..."` and `-header-host`), strips unauthorized headers on cross-host redirects, and refuses to leak sensitive auth headers (`Cookie`, `Authorization`, `X-Api-Key`, etc.) across multiple distinct hosts.
+- **Deep Coverage:** Recursive in-scope JS crawling (`-d`), source map discovery & parsing (`-sourcemaps`, including inline `data:` base64 maps, `//# sourceMappingURL`, `SourceMap`/`X-SourceMap` headers, and `sourcesContent`), `robots.txt` + `sitemap.xml` harvesting (`-robots`), and `stdin` pipeline support.
+- **Pipeline-Ready Output:** Deterministically sorted output in plain text, `-silent` mode (for piping into `httpx`/`nuclei`), or `-jsonl` (with `source`, `raw_path`, `category`, `in_scope`, and optional `-probe` HTTP status/length/content-type).
+
+---
+
+## Binding Rules
+
+Given source file `https://target.tld/app/assets/index.js`:
+
+| Discovered Path | Bound URL |
+|---|---|
+| `assets/x.css` | `https://target.tld/app/assets/x.css` |
+| `./chunk.js`, `chunk.js` | `https://target.tld/app/assets/chunk.js` |
+| `/api/trips` | `https://target.tld/api/trips` |
+| `api/v1/users` | `https://target.tld/api/v1/users` (or `<base>/api/v1/users` with `-base`) |
+| `//cdn.host/x.js` | `https://cdn.host/x.js` |
+| `https://api.host/v1` | `https://api.host/v1` |
+
+---
+
+## Installation
+
+### `go install` (Linux / Kali / macOS / Windows)
+
+```bash
+go install github.com/flysand-ZR-7/urlbinder@latest
+```
+
+Make sure `$HOME/go/bin` is in your `PATH`:
+
+```bash
+export PATH="$PATH:$(go env GOPATH)/bin"
+```
+
+### Build from Source
+
+```bash
+git clone https://github.com/flysand-ZR-7/urlbinder.git
+cd urlbinder
+go build -ldflags "-s -w" -o urlbinder .
+```
+
+---
+
+## Usage Examples
+
+```bash
+# Single JS or HTML URL
+urlbinder -u https://target.tld/app/assets/index.js
+
+# Target list with recursive JS crawl (depth 2), source maps, and robots/sitemap
+urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt
+
+# Authenticated scan with host-bound session cookie (never leaks to other hosts)
+urlbinder -u https://target.tld/app/index.html -d 2 -rl 5 -H "Cookie: session=..."
+
+# Multi-host list with per-host credentials
+urlbinder -l targets.txt -H "app.target.tld|Cookie: sid=abc" -H "api.target.tld|Authorization: Bearer tok"
+
+# Pipe from stdin and chain directly into httpx
+cat js_urls.txt | urlbinder -silent | httpx -sc -cl
+
+# JSON Lines output filtered to API & config endpoints with live in-scope status probing
+urlbinder -u https://target.tld/ -d 2 -sourcemaps -probe -cat api,config -jsonl -o findings.jsonl
+
+# Route traffic through Burp Suite
+urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
+```
+
+---
+
+## Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-u` | `""` | Single target URL (JS or HTML) |
+| `-l` | `""` | File with one URL per line (`-` for stdin) |
+| `-o` | `""` | Save output to file (`0600` permissions) |
+| `-d` | `0` | Follow discovered in-scope JS N levels deep |
+| `-c` | `5` | Concurrent worker count |
+| `-rl` | `10` | Max requests per second (`0` = unlimited) |
+| `-timeout` | `20s` | Per-request HTTP timeout |
+| `-max-size` | `30` | Max response body size in MiB |
+| `-base` | `""` | Base URL for non-overlapping relative API paths |
+| `-H` | — | Custom header `'Name: value'` or host-bound `'host.tld\|Name: value'` (repeatable) |
+| `-header-host` | `""` | Bind plain `-H` headers to these comma-separated hosts |
+| `-allow-global-headers` | `false` | Explicitly allow sending sensitive `-H` headers to multiple hosts |
+| `-scope` | `""` | Additional in-scope hosts (comma-separated) |
+| `-subs` | `false` | Include subdomains of target hosts in scope |
+| `-follow-oos` | `false` | Allow out-of-scope redirects (unauthorized headers still stripped) |
+| `-sourcemaps` | `false` | Fetch and parse discovered in-scope `.map` source maps |
+| `-robots` | `false` | Fetch `robots.txt` and `sitemap.xml` for in-scope origins |
+| `-probe` | `false` | Probe discovered in-scope URLs for HTTP status, length, and content type |
+| `-silent` | `false` | Print only bound URLs (clean for piping) |
+| `-jsonl` | `false` | Output JSON Lines with source file, raw path, category, and metadata |
+| `-tags` | `false` | Show `[category]` tags next to bound URLs |
+| `-cat` | `""` | Filter by comma-separated categories (`api,js,sourcemap,config,asset,document,url,other`) |
+| `-in-scope` | `false` | Emit only in-scope bound URLs |
+| `-proxy` | `""` | HTTP/SOCKS proxy URL (e.g. `http://127.0.0.1:8080`) |
+| `-ua` | `urlbinder/2.0.0` | Custom `User-Agent` header |
+| `-k` | `false` | Skip TLS certificate verification |
+| `-v` | `false` | Verbose diagnostics on stderr |
+| `-version` | `false` | Print version and exit |
+
+---
+
+## Development & Testing
+
+```bash
+go vet ./...
+go test -v -race ./...
+```
+
+Sample test fixtures for Vite, Webpack, and HTML (`<base href>`) live under `testdata/`.
+
+---
+
+## Disclaimer
+
+This tool is provided for authorized security testing, bug bounty research, and defensive auditing only. The author is not responsible for misuse or damage caused by unauthorized testing.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
