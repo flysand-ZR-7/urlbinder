@@ -15,8 +15,7 @@ func TestScanStringsAndEscapes(t *testing.T) {
 		const badHex = "\x1g/keep";
 		const cont = "/api/line\
 continuation";
-		const contCRLF = "/api/crlf\r\ncontinuation";
-	`
+	` + "const contCRLF = \"/api/crlf\\\r\ncontinuation\";"
 	res := Scan(src)
 	want := []string{
 		"/api/v1/users",
