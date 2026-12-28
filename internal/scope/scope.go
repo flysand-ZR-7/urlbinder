@@ -13,6 +13,10 @@ import (
 	"github.com/flysand-ZR-7/urlbinder/internal/binder"
 )
 
+// DefaultUserAgent is a standard browser User-Agent used to avoid trivial
+// WAF/CDN User-Agent blocks on static JS/HTML assets. Override with -ua or -H.
+const DefaultUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 // ErrOutOfScopeRedirect is returned by CheckRedirect when a redirect attempts
 // to leave the configured target scope.
 var ErrOutOfScopeRedirect = errors.New("blocked out-of-scope redirect")
@@ -64,7 +68,7 @@ type Config struct {
 func NewPolicy(cfg Config) (*Policy, error) {
 	ua := strings.TrimSpace(cfg.UserAgent)
 	if ua == "" {
-		ua = "urlbinder/2.0"
+		ua = DefaultUserAgent
 	}
 
 	p := &Policy{
@@ -192,9 +196,16 @@ func isIPLiteral(host string) bool {
 	return host != ""
 }
 
-// ApplyHeaders attaches User-Agent and all host-authorized custom headers to req.
+// ApplyHeaders attaches browser-compatible default headers and all
+// host-authorized custom headers to req.
 func (p *Policy) ApplyHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", p.userAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	if req.URL != nil && isStaticAssetPath(req.URL.Path) {
+		req.Header.Set("Referer", binder.CanonicalOrigin(req.URL)+"/")
+	}
+
 	var cookies []string
 	for _, r := range p.headers {
 		if !headerMatchesURL(r.HostPattern, req.URL) {
@@ -213,6 +224,16 @@ func (p *Policy) ApplyHeaders(req *http.Request) {
 	if len(cookies) > 0 {
 		req.Header.Set("Cookie", strings.Join(cookies, "; "))
 	}
+}
+
+func isStaticAssetPath(p string) bool {
+	lower := strings.ToLower(p)
+	for _, ext := range []string{".js", ".mjs", ".cjs", ".map", ".css"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckRedirect enforces redirect hop limits, blocks out-of-scope redirects

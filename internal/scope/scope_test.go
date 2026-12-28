@@ -129,3 +129,44 @@ func TestHeaderBindingPreventsCrossHostLeak(t *testing.T) {
 		t.Errorf("expected Cookie stripped on cross-host redirect, got %q", got)
 	}
 }
+
+func TestDefaultBrowserHeadersAndOverrides(t *testing.T) {
+	pol, err := NewPolicy(Config{
+		TargetURLs: []string{"https://target.tld/app/assets/index.js"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+
+	jsReq, _ := http.NewRequest("GET", "https://target.tld/app/assets/index.js", nil)
+	pol.ApplyHeaders(jsReq)
+	if got := jsReq.Header.Get("User-Agent"); got != DefaultUserAgent {
+		t.Errorf("User-Agent = %q, want DefaultUserAgent", got)
+	}
+	if got := jsReq.Header.Get("Accept"); got != "*/*" {
+		t.Errorf("Accept = %q, want */*", got)
+	}
+	if got := jsReq.Header.Get("Referer"); got != "https://target.tld/" {
+		t.Errorf("Referer for .js = %q, want https://target.tld/", got)
+	}
+
+	// Custom -H Referer and User-Agent must override defaults.
+	polOverride, err := NewPolicy(Config{
+		TargetURLs: []string{"https://target.tld/app/assets/index.js"},
+		RawHeaders: []string{
+			"Referer: https://target.tld/app/",
+			"User-Agent: custom-bugbounty-ua",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy override: %v", err)
+	}
+	ovReq, _ := http.NewRequest("GET", "https://target.tld/app/assets/index.js", nil)
+	polOverride.ApplyHeaders(ovReq)
+	if got := ovReq.Header.Get("Referer"); got != "https://target.tld/app/" {
+		t.Errorf("overridden Referer = %q, want https://target.tld/app/", got)
+	}
+	if got := ovReq.Header.Get("User-Agent"); got != "custom-bugbounty-ua" {
+		t.Errorf("overridden User-Agent = %q, want custom-bugbounty-ua", got)
+	}
+}

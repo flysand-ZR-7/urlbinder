@@ -8,19 +8,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/flysand-ZR-7/urlbinder/internal/binder"
 	"github.com/flysand-ZR-7/urlbinder/internal/crawler"
+	"github.com/flysand-ZR-7/urlbinder/internal/extractor"
+	"github.com/flysand-ZR-7/urlbinder/internal/filter"
 	"github.com/flysand-ZR-7/urlbinder/internal/output"
 	"github.com/flysand-ZR-7/urlbinder/internal/scope"
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.0.0"
+var Version = "2.1.0"
 
 type multiFlag []string
 
@@ -31,6 +35,8 @@ func main() {
 	var (
 		one                = flag.String("u", "", "single target URL (JS or HTML)")
 		list               = flag.String("l", "", "file with one URL per line (use '-' for stdin)")
+		localFile          = flag.String("f", "", "parse a local JS/HTML/.map/robots/sitemap file offline (use '-' for stdin)")
+		srcURL             = flag.String("src", "", "original source URL for binding paths extracted from -f")
 		outFile            = flag.String("o", "", "save output to file")
 		depth              = flag.Int("d", 0, "follow discovered in-scope JS N levels deep")
 		threads            = flag.Int("c", 5, "concurrent requests")
@@ -39,7 +45,7 @@ func main() {
 		maxSizeMB          = flag.Int64("max-size", 30, "max response body size in MiB")
 		base               = flag.String("base", "", "base URL for relative API paths like api/v1/x")
 		proxyURL           = flag.String("proxy", "", "HTTP/SOCKS proxy URL (e.g. http://127.0.0.1:8080)")
-		userAgent          = flag.String("ua", "urlbinder/"+Version, "custom User-Agent header")
+		userAgent          = flag.String("ua", scope.DefaultUserAgent, "custom User-Agent header")
 		silent             = flag.Bool("silent", false, "print only bound URLs (clean for piping)")
 		jsonl              = flag.Bool("jsonl", false, "output JSON Lines with source, category, and metadata")
 		tags               = flag.Bool("tags", false, "display category tags next to bound URLs")
@@ -64,6 +70,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "urlbinder v%s — extract JS/HTML endpoints & bind to canonical URLs\n\n", Version)
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  urlbinder -u https://target.tld/app/assets/index.js\n")
+		fmt.Fprintf(os.Stderr, "  urlbinder -f index.js -src https://target.tld/app/assets/index.js -o bound.txt\n")
 		fmt.Fprintf(os.Stderr, "  urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt\n")
 		fmt.Fprintf(os.Stderr, "  cat urls.txt | urlbinder -silent | httpx -sc -cl\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
@@ -81,6 +88,49 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
+	}
+
+	maxBytes := *maxSizeMB << 20
+	if maxBytes <= 0 {
+		maxBytes = 30 << 20
+	}
+
+	// Offline local file mode (-f <file> -src <url>): zero network requests.
+	if strings.TrimSpace(*localFile) != "" {
+		effectiveSrc := strings.TrimSpace(*srcURL)
+		if effectiveSrc == "" {
+			effectiveSrc = strings.TrimSpace(*one)
+		}
+		if effectiveSrc == "" {
+			fmt.Fprintf(os.Stderr, "[!] -f requires -src <url> (or -u <url>) so extracted paths can be bound to the target origin\n")
+			os.Exit(1)
+		}
+		pol, err := scope.NewPolicy(scope.Config{
+			TargetURLs:      []string{effectiveSrc},
+			ExtraScopeHosts: splitCSV(*extraScope),
+			AllowSubdomains: *allowSubs,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+			os.Exit(1)
+		}
+		res, err := runOfflineFile(*localFile, effectiveSrc, *base, maxBytes, pol, os.Stdin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+			os.Exit(1)
+		}
+		if err := output.Write(os.Stdout, res.RawPaths, res.Findings, output.Options{
+			Silent:      *silent,
+			JSONL:       *jsonl,
+			OutFile:     *outFile,
+			Categories:  cats,
+			OnlyInScope: *onlyInScope,
+			ShowTags:    *tags,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	targets, err := readTargets(*one, *list, os.Stdin)
@@ -106,11 +156,6 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
-	}
-
-	maxBytes := *maxSizeMB << 20
-	if maxBytes <= 0 {
-		maxBytes = 30 << 20
 	}
 
 	cr, err := crawler.New(crawler.Config{
@@ -221,4 +266,93 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func runOfflineFile(filePath, rawSrc, baseURL string, maxBytes int64, pol *scope.Policy, stdin io.Reader) (crawler.RunResult, error) {
+	src, err := url.Parse(rawSrc)
+	if err != nil {
+		return crawler.RunResult{}, fmt.Errorf("invalid -src URL %q: %w", rawSrc, err)
+	}
+	scheme := strings.ToLower(src.Scheme)
+	if (scheme != "http" && scheme != "https") || src.Host == "" {
+		return crawler.RunResult{}, fmt.Errorf("invalid -src URL %q: expected http:// or https:// URL", rawSrc)
+	}
+
+	var r io.Reader
+	if filePath == "-" {
+		r = stdin
+	} else {
+		f, err := os.Open(filePath)
+		if err != nil {
+			return crawler.RunResult{}, err
+		}
+		defer f.Close()
+		r = f
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r, maxBytes))
+	if err != nil {
+		return crawler.RunResult{}, err
+	}
+
+	ext := extractor.Extract(body, "", src)
+	var (
+		paths    []string
+		findings []output.Finding
+		seenPath = make(map[string]bool)
+		seenFull = make(map[string]bool)
+	)
+
+	record := func(raw string, forceCat filter.Category) {
+		norm := filter.Normalize(raw)
+		if !filter.IsEndpoint(norm) {
+			return
+		}
+		if !seenPath[norm] {
+			seenPath[norm] = true
+			paths = append(paths, norm)
+		}
+		full := binder.Bind(src, norm, binder.Options{
+			BaseURL:   baseURL,
+			DocBase:   ext.DocBase,
+			AssetBase: ext.AssetBase,
+		})
+		if seenFull[full] {
+			return
+		}
+		seenFull[full] = true
+
+		cat := forceCat
+		if cat == "" {
+			cat = filter.Classify(full)
+			if cat == filter.CategoryOther || cat == filter.CategoryURL {
+				if pCat := filter.Classify(norm); pCat != filter.CategoryOther && pCat != filter.CategoryURL {
+					cat = pCat
+				}
+			}
+		}
+		inScope := false
+		if u, err := url.Parse(full); err == nil {
+			inScope = pol.InScope(u)
+		}
+		findings = append(findings, output.Finding{
+			URL:      full,
+			RawPath:  norm,
+			Source:   src.String(),
+			Category: cat,
+			InScope:  inScope,
+		})
+	}
+
+	for _, p := range ext.Paths {
+		record(p, "")
+	}
+	for _, sm := range ext.SourceMaps {
+		record(sm, filter.CategorySourceMap)
+	}
+
+	return crawler.RunResult{
+		RawPaths: paths,
+		Findings: findings,
+	}, nil
 }

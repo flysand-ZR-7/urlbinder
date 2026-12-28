@@ -178,7 +178,14 @@ func (c *Crawler) fetch(ctx context.Context, rawURL string) (*fetchResponse, err
 
 	if res.StatusCode >= 400 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+		switch res.StatusCode {
+		case http.StatusForbidden:
+			return nil, fmt.Errorf("HTTP 403 (blocked by WAF/CDN or missing session — try -H \"Cookie: ...\", -H \"Referer: ...\", -ua, -proxy, or save locally and run -f <file> -src <url>)")
+		case http.StatusUnauthorized:
+			return nil, fmt.Errorf("HTTP 401 (authentication required — pass -H \"Authorization: ...\" or -H \"Cookie: ...\")")
+		default:
+			return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+		}
 	}
 
 	limited := io.LimitReader(res.Body, c.cfg.MaxBodyBytes+1)

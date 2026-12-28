@@ -68,6 +68,9 @@ go build -ldflags "-s -w" -o urlbinder .
 # Single JS or HTML URL
 urlbinder -u https://target.tld/app/assets/index.js
 
+# Offline local file mode (for WAF/Akamai/Cloudflare-protected bundles saved from browser or Burp)
+urlbinder -f index.js -src https://target.tld/app/assets/index.js -o bound.txt
+
 # Target list with recursive JS crawl (depth 2), source maps, and robots/sitemap
 urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt
 
@@ -95,6 +98,8 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 |---|---|---|
 | `-u` | `""` | Single target URL (JS or HTML) |
 | `-l` | `""` | File with one URL per line (`-` for stdin) |
+| `-f` | `""` | Parse a local JS/HTML/`.map`/`robots.txt`/`sitemap.xml` file offline (`-` for stdin) |
+| `-src` | `""` | Original source URL for binding paths extracted from `-f` |
 | `-o` | `""` | Save output to file (`0600` permissions) |
 | `-d` | `0` | Follow discovered in-scope JS N levels deep |
 | `-c` | `5` | Concurrent worker count |
@@ -117,10 +122,29 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `-cat` | `""` | Filter by comma-separated categories (`api,js,sourcemap,config,asset,document,url,other`) |
 | `-in-scope` | `false` | Emit only in-scope bound URLs |
 | `-proxy` | `""` | HTTP/SOCKS proxy URL (e.g. `http://127.0.0.1:8080`) |
-| `-ua` | `urlbinder/2.0.0` | Custom `User-Agent` header |
+| `-ua` | Chrome desktop UA | Custom `User-Agent` header (defaults to standard browser UA) |
 | `-k` | `false` | Skip TLS certificate verification |
 | `-v` | `false` | Verbose diagnostics on stderr |
 | `-version` | `false` | Print version and exit |
+
+---
+
+## Handling HTTP 403 / WAF-Protected Targets
+
+`urlbinder` sends standard browser headers (`User-Agent`, `Accept`, `Accept-Language`, and same-origin `Referer` for static JS/CSS/map assets) by default. If a target uses strict bot protection (e.g. Akamai Bot Manager or Cloudflare TLS fingerprinting) or requires an active browser session:
+
+1. Pass your authorized browser cookies / headers:
+   ```bash
+   urlbinder -u https://target.tld/app/assets/index.js -H "Cookie: ..." -H "Referer: https://target.tld/app/"
+   ```
+2. Route through Burp Suite:
+   ```bash
+   urlbinder -u https://target.tld/app/assets/index.js -proxy http://127.0.0.1:8080 -k
+   ```
+3. Or save the JS/HTML response from your browser or Burp and run **offline** (zero network requests):
+   ```bash
+   urlbinder -f index.js -src https://target.tld/app/assets/index.js -o collection.txt
+   ```
 
 ---
 

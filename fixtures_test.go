@@ -5,11 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/flysand-ZR-7/urlbinder/internal/binder"
 	"github.com/flysand-ZR-7/urlbinder/internal/extractor"
 	"github.com/flysand-ZR-7/urlbinder/internal/filter"
+	"github.com/flysand-ZR-7/urlbinder/internal/scope"
 )
 
 func runFixture(t *testing.T, fixturePath, srcURL, contentType, baseFlag string) []string {
@@ -106,4 +108,41 @@ func TestSampleBundleFixtures(t *testing.T) {
 			t.Errorf("HTML fixture leaked commented link")
 		}
 	})
+}
+
+func TestOfflineFileMode(t *testing.T) {
+	srcURL := "https://target.tld/app/assets/index.js"
+	pol, err := scope.NewPolicy(scope.Config{TargetURLs: []string{srcURL}})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+
+	// Parse Vite bundle from disk offline.
+	res, err := runOfflineFile(filepath.Join("testdata", "vite_bundle.js"), srcURL, "", 30<<20, pol, nil)
+	if err != nil {
+		t.Fatalf("runOfflineFile(disk): %v", err)
+	}
+	urls := make([]string, 0, len(res.Findings))
+	for _, f := range res.Findings {
+		urls = append(urls, f.URL)
+	}
+	for _, want := range []string{
+		"https://target.tld/app/assets/vendor-9f2a1c.js",
+		"https://target.tld/app/assets/styles-88c1.css",
+		"https://target.tld/api/trips",
+		"https://target.tld/app/assets/index.js.map",
+	} {
+		if !slices.Contains(urls, want) {
+			t.Errorf("offline file mode missing %q\ngot: %v", want, urls)
+		}
+	}
+
+	// Parse from stdin ('-').
+	stdinRes, err := runOfflineFile("-", srcURL, "", 30<<20, pol, strings.NewReader(`fetch("/api/v3/offline-stdin");`))
+	if err != nil {
+		t.Fatalf("runOfflineFile(stdin): %v", err)
+	}
+	if len(stdinRes.Findings) != 1 || stdinRes.Findings[0].URL != "https://target.tld/api/v3/offline-stdin" {
+		t.Fatalf("unexpected stdin findings: %+v", stdinRes.Findings)
+	}
 }
