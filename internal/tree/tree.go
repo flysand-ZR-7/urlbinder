@@ -103,9 +103,10 @@ func Render(r Report, entryFilter func(Entry) bool) string {
 		if n == nil {
 			return
 		}
-		if _, exists := crawledInfo[n.ID]; !exists {
-			crawledInfo[n.ID] = n
+		if _, exists := crawledInfo[n.ID]; exists {
+			return
 		}
+		crawledInfo[n.ID] = n
 		for _, ch := range n.Children {
 			indexNode(ch)
 		}
