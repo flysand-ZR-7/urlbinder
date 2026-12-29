@@ -71,6 +71,9 @@ urlbinder -u https://target.tld/app/assets/index.js
 # Offline local file mode (for WAF/Akamai/Cloudflare-protected bundles saved from browser or Burp)
 urlbinder -f index.js -src https://target.tld/app/assets/index.js -o bound.txt
 
+# Strict keyword scope limit (only scan/fetch/crawl/probe hosts containing "groww" or "assets")
+urlbinder -l all_urls.txt --inscope groww,assets -d 2 -o groww_bound.txt
+
 # CDN-hosted JS bundle (e.g. Next.js on assets/cdn host): bind app/API routes to main origin & show only live endpoints
 urlbinder -u https://assets.target.tld/_next/static/chunks/main.js -origin https://target.tld -d 2 -probe -mc 200,201,301,302,401,403
 
@@ -118,6 +121,7 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `-header-host` | `""` | Bind plain `-H` headers to these comma-separated hosts |
 | `-allow-global-headers` | `false` | Explicitly allow sending sensitive `-H` headers to multiple hosts |
 | `-scope` | `""` | Additional in-scope hosts (comma-separated) |
+| `--inscope` | `""` | Strict hostname keyword scope filter: only scan/fetch/crawl/probe/redirect hosts containing at least one comma-separated word (e.g. `--inscope groww` or `--inscope groww,assets`; repeatable) |
 | `-subs` | `false` | Include subdomains of target hosts in scope |
 | `-follow-oos` | `false` | Allow out-of-scope redirects (unauthorized headers still stripped) |
 | `-sourcemaps` | `false` | Fetch and parse discovered in-scope `.map` source maps |

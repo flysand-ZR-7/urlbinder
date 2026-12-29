@@ -170,3 +170,49 @@ func TestDefaultBrowserHeadersAndOverrides(t *testing.T) {
 		t.Errorf("overridden User-Agent = %q, want custom-bugbounty-ua", got)
 	}
 }
+
+func TestKeywordScopeLimit(t *testing.T) {
+	pol, err := NewPolicy(Config{
+		TargetURLs: []string{
+			"https://groww.in/app.js",
+			"https://algotest.xyz/sso-login-groww",
+			"https://cdn.thirdparty.com/assets/tracker.js",
+		},
+		ScopeKeywords: []string{"Groww", "assets"},
+		RawHeaders:    []string{"Cookie: sid=onlygroww"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy(ScopeKeywords): %v", err)
+	}
+
+	// Hostnames containing "groww" or "assets" MUST be in scope.
+	for _, allowed := range []string{
+		"https://groww.in/api/v1/login",
+		"https://assets-netstorage.groww.in/_next/static/chunks/main.js",
+		"https://api.groww.in/v2/orders",
+		"https://static-assets.example.org/bundle.js",
+	} {
+		if !pol.InScope(mustURL(t, allowed)) {
+			t.Errorf("expected %q to be IN scope for keywords [groww, assets]", allowed)
+		}
+	}
+
+	// Hostnames NOT containing "groww" or "assets" MUST be blocked—even if path contains "groww" or "assets"!
+	for _, blocked := range []string{
+		"https://algotest.xyz/sso-login-groww",
+		"https://cdn.thirdparty.com/assets/tracker.js",
+		"https://google-analytics.com/analytics.js",
+		"https://evil.tld/groww",
+	} {
+		if pol.InScope(mustURL(t, blocked)) {
+			t.Errorf("expected %q to be OUT of scope (hostname does not match keywords)", blocked)
+		}
+	}
+
+	// Redirect to non-matching host MUST be blocked even if redirect path contains keyword.
+	origReq, _ := http.NewRequest("GET", "https://groww.in/app.js", nil)
+	redirReq, _ := http.NewRequest("GET", "https://algotest.xyz/sso-login-groww", nil)
+	if err := pol.CheckRedirect(redirReq, []*http.Request{origReq}); !errors.Is(err, ErrOutOfScopeRedirect) {
+		t.Fatalf("expected ErrOutOfScopeRedirect for non-keyword redirect host, got %v", err)
+	}
+}

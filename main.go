@@ -26,7 +26,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.3.0"
+var Version = "2.4.0"
 
 type multiFlag []string
 
@@ -70,8 +70,10 @@ func main() {
 		verbose            = flag.Bool("v", false, "verbose diagnostics on stderr")
 		showVersion        = flag.Bool("version", false, "print version and exit")
 		hdrs               multiFlag
+		inscopeFlags       multiFlag
 	)
 	flag.Var(&hdrs, "H", "custom header 'Name: value' or host-bound 'host.tld|Name: value' (repeatable)")
+	flag.Var(&inscopeFlags, "inscope", "only scan/fetch/crawl/probe hosts containing these comma-separated words (e.g. --inscope groww,assets; repeatable)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "urlbinder v%s — extract JS/HTML endpoints & bind to canonical URLs\n\n", Version)
@@ -119,6 +121,10 @@ func main() {
 	if appOrigin != nil {
 		extraHosts = append(extraHosts, appOrigin.Host)
 	}
+	var scopeKeywords []string
+	for _, rawKW := range inscopeFlags {
+		scopeKeywords = append(scopeKeywords, splitCSV(rawKW)...)
+	}
 
 	maxBytes := *maxSizeMB << 20
 	if maxBytes <= 0 {
@@ -140,6 +146,7 @@ func main() {
 		pol, err := scope.NewPolicy(scope.Config{
 			TargetURLs:      []string{effectiveSrc},
 			ExtraScopeHosts: extraHosts,
+			ScopeKeywords:   scopeKeywords,
 			AllowSubdomains: *allowSubs,
 		})
 		if err != nil {
@@ -203,6 +210,7 @@ func main() {
 	pol, err := scope.NewPolicy(scope.Config{
 		TargetURLs:         targets,
 		ExtraScopeHosts:    extraHosts,
+		ScopeKeywords:      scopeKeywords,
 		AllowSubdomains:    *allowSubs,
 		AllowOOSRedirects:  *allowOOSRedirects,
 		RawHeaders:         hdrs,

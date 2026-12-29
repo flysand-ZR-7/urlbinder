@@ -189,3 +189,40 @@ func TestEndToEndViteCrawlSourceMapsRobotsProbeAndOOSBlock(t *testing.T) {
 		}
 	}
 }
+
+func TestCrawlerInScopeKeywordsSkipsNonMatchingSeeds(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `fetch("/api/v1/never-fetched");`)
+	}))
+	defer srv.Close()
+
+	// Keyword "groww" does not match 127.0.0.1, so ZERO HTTP requests must be sent.
+	pol, err := scope.NewPolicy(scope.Config{
+		TargetURLs:    []string{srv.URL + "/groww/app.js"},
+		ScopeKeywords: []string{"groww"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+
+	cr, err := New(Config{
+		Policy:  pol,
+		Depth:   1,
+		Threads: 2,
+		Silent:  true,
+	})
+	if err != nil {
+		t.Fatalf("crawler.New: %v", err)
+	}
+	defer cr.Close()
+
+	res := cr.Run(context.Background(), []string{srv.URL + "/groww/app.js"})
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("server received %d requests despite not matching --inscope keyword, want 0", got)
+	}
+	if len(res.Findings) != 0 {
+		t.Fatalf("expected 0 findings when all seeds are out of keyword scope, got %d", len(res.Findings))
+	}
+}

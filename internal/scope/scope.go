@@ -44,6 +44,7 @@ type HeaderRule struct {
 // Policy defines which hosts are in scope and how redirects and headers behave.
 type Policy struct {
 	hosts             map[string]bool // normalized hostname (without default port)
+	keywords          []string        // optional case-insensitive hostname keywords (--inscope)
 	allowSubdomains   bool
 	allowOOSRedirects bool
 	headers           []HeaderRule
@@ -54,6 +55,7 @@ type Policy struct {
 type Config struct {
 	TargetURLs         []string
 	ExtraScopeHosts    []string
+	ScopeKeywords      []string // if non-empty, ONLY hosts containing at least one keyword are in scope
 	AllowSubdomains    bool
 	AllowOOSRedirects  bool
 	RawHeaders         []string // "Name: Value" or "host.tld|Name: Value"
@@ -78,10 +80,22 @@ func NewPolicy(cfg Config) (*Policy, error) {
 		userAgent:         ua,
 	}
 
+	seenKW := make(map[string]bool)
+	for _, kw := range cfg.ScopeKeywords {
+		k := strings.ToLower(strings.TrimSpace(kw))
+		if k != "" && !seenKW[k] {
+			seenKW[k] = true
+			p.keywords = append(p.keywords, k)
+		}
+	}
+
 	initialHosts := make(map[string]bool)
 	for _, raw := range cfg.TargetURLs {
 		u, err := url.Parse(strings.TrimSpace(raw))
 		if err != nil || !isWebScheme(u.Scheme) || u.Host == "" {
+			continue
+		}
+		if len(p.keywords) > 0 && !p.matchesKeyword(u.Hostname()) {
 			continue
 		}
 		h := binder.NormalizeHost(u.Scheme, u.Host)
@@ -91,6 +105,9 @@ func NewPolicy(cfg Config) (*Policy, error) {
 	for _, eh := range cfg.ExtraScopeHosts {
 		h := normalizePattern(eh)
 		if h != "" {
+			if len(p.keywords) > 0 && !p.matchesKeyword(stripPort(h)) {
+				continue
+			}
 			p.hosts[h] = true
 		}
 	}
@@ -157,15 +174,20 @@ func NewPolicy(cfg Config) (*Policy, error) {
 }
 
 // InScope reports whether u belongs to an authorized target host.
+// When ScopeKeywords (--inscope) are configured, the URL's hostname MUST
+// contain at least one configured keyword (case-insensitive).
 func (p *Policy) InScope(u *url.URL) bool {
 	if u == nil || !isWebScheme(u.Scheme) || u.Host == "" {
 		return false
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if len(p.keywords) > 0 {
+		return p.matchesKeyword(hostname)
 	}
 	normHost := binder.NormalizeHost(u.Scheme, u.Host)
 	if p.hosts[normHost] {
 		return true
 	}
-	hostname := strings.ToLower(u.Hostname())
 	if p.hosts[hostname] {
 		return true
 	}
@@ -181,6 +203,21 @@ func (p *Policy) InScope(u *url.URL) bool {
 		}
 	}
 	return false
+}
+
+func (p *Policy) matchesKeyword(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	for _, kw := range p.keywords {
+		if strings.Contains(h, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ScopeKeywords returns the active --inscope host keywords, if any.
+func (p *Policy) ScopeKeywords() []string {
+	return append([]string(nil), p.keywords...)
 }
 
 func isIPLiteral(host string) bool {
@@ -260,8 +297,12 @@ func (p *Policy) CheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// ScopeHosts returns a copy of the normalized hosts currently in scope.
+// ScopeHosts returns a copy of the normalized hosts currently in scope
+// (or keyword descriptors when --inscope keywords are active).
 func (p *Policy) ScopeHosts() []string {
+	if len(p.keywords) > 0 {
+		return []string{"keywords: " + strings.Join(p.keywords, ", ")}
+	}
 	out := make([]string, 0, len(p.hosts))
 	for h := range p.hosts {
 		out = append(out, h)

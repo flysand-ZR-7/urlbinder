@@ -240,6 +240,7 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		originsForRobot = make(map[string]bool)
 		warnedCDN       = make(map[string]bool)
 		skippedTempl    = 0
+		skippedOOS      = 0
 		depthReached    = 0
 		totalCrawled    = 0
 	)
@@ -255,7 +256,10 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		}
 		u, err := url.Parse(clean)
 		if err != nil || !c.cfg.Policy.InScope(u) {
-			c.logErr("[!] skipping invalid or out-of-scope target: %s\n", raw)
+			skippedOOS++
+			if c.cfg.Verbose {
+				c.logErr("[!] skipping out-of-scope or invalid target: %s\n", raw)
+			}
 			continue
 		}
 		if c.cfg.Origin == nil && !warnedCDN[u.Host] && binder.LooksLikeCDNHost(u.Hostname()) {
@@ -299,6 +303,13 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 	}
 	if skippedTempl > 0 {
 		c.logErr("[*] skipped %d templated seed URLs containing unresolved placeholders ({param}/{slug}/[id]/:param)\n", skippedTempl)
+	}
+	if skippedOOS > 0 {
+		if kws := c.cfg.Policy.ScopeKeywords(); len(kws) > 0 {
+			c.logErr("[*] skipped %d out-of-scope seed URLs not matching --inscope (%s)\n", skippedOOS, strings.Join(kws, ", "))
+		} else {
+			c.logErr("[*] skipped %d invalid or out-of-scope seed URLs\n", skippedOOS)
+		}
 	}
 
 	recordPath := func(raw string, src *url.URL, docBase, assetBase *url.URL, forceCategory filter.Category, depth int) (norm, full string, cat filter.Category, inScope, ok bool) {
