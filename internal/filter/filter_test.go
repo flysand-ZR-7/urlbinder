@@ -7,6 +7,8 @@ func TestNormalize(t *testing.T) {
 		"{param}/api/v1/users":        "/api/v1/users",
 		"  /api/v1/orders  ":          "/api/v1/orders",
 		"/api/v1/users/{param}/roles": "/api/v1/users/{param}/roles",
+		"/api/v1/pricing?":            "/api/v1/pricing",
+		"/all?":                       "/all",
 	}
 	for in, want := range cases {
 		if got := Normalize(in); got != want {
@@ -38,6 +40,13 @@ func TestIsEndpoint(t *testing.T) {
 		".env",
 		".well-known/openid-configuration",
 		".git/config",
+		"Intraday-mock-flow.webm",
+		"/api/v1/login/check_email",
+		"/api/v1/blogs/{slug}",
+		"/api/v1/blogs/category/:slug",
+		"/bff/stocks/gql/bonds",
+		"/blog/[searchId]",
+		"app-assets/us-stocks/rive/mds_rive_usstocks_onboarding.riv",
 	}
 	for _, s := range valid {
 		if !IsEndpoint(s) {
@@ -79,6 +88,49 @@ func TestIsEndpoint(t *testing.T) {
 		"iVBORw0KGgoAAAANSUhEUgAA/AAAABJRU5ErkJggg==",
 		"abcDEF1234567890+/xyz==",
 		"has space/in/path",
+		// Real-world Next.js/React/Redux/Sentry/Firebase bundle noise
+		"BUY/SELL",
+		"Buy/Sell",
+		"Bonus/Split",
+		"CEO/MD",
+		"Dividend/share",
+		"Gainers/Losers",
+		"Invest/Apply",
+		"Pledge/unpledge",
+		"Price/unit",
+		"Qty/Amt",
+		"Stock/ETF/MF",
+		"TLS/SSL",
+		"TSL/TGT",
+		"Bun/",
+		"Deno/",
+		"Trident/",
+		"Node.js/",
+		"NATS/1.0",
+		"SIGN/",
+		"_PROOF/",
+		"JsCore/{param}/{param}",
+		"FD/GET_FD_ORDER_DATA",
+		"PaymentsError/INCORRECT_VPA",
+		"PaymentsError/NO_PAYMENT_CONTEXT_PASSED",
+		"/SENTRY_OPTIONAL_PREFIX",
+		"/SENTRY_OPTIONAL_PREFIX{param}",
+		"/TGT",
+		"/USD",
+		"/_app",
+		"/_document",
+		"/_error",
+		"/_not-found",
+		"/a/b",
+		"/a/i",
+		"/about-us$",
+		"/banking/*",
+		"/blog*",
+		"auth/user-not-found",
+		"auth/network-request-failed",
+		"auth/multi-factor-auth-required",
+		"axios/{param}",
+		"b/{param}/o",
 	}
 	for _, s := range invalid {
 		if IsEndpoint(s) {
@@ -106,6 +158,35 @@ func TestClassify(t *testing.T) {
 	for in, want := range cases {
 		if got := Classify(in); got != want {
 			t.Errorf("Classify(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestHasTemplatePlaceholder(t *testing.T) {
+	templated := []string{
+		"https://target.tld/api/v1/users/{param}",
+		"https://target.tld/api/v1/blogs/{slug}",
+		"https://target.tld/api/v1/blogs/category/:slug",
+		"https://target.tld/api/v1/metal-rates/cities/:city/graph",
+		"https://target.tld/_next/:path+",
+		"https://target.tld/blog/[searchId]",
+		"https://target.tld/blog/category/[searchId]/page/[pageNumber]",
+	}
+	for _, u := range templated {
+		if !HasTemplatePlaceholder(u) {
+			t.Errorf("HasTemplatePlaceholder(%q) = false, want true", u)
+		}
+	}
+
+	concrete := []string{
+		"https://target.tld/api/v1/login/user",
+		"https://target.tld:8443/api/v1/health",
+		"http://[::1]:8080/internal",
+		"https://target.tld/api/v1/aiki?state=",
+	}
+	for _, u := range concrete {
+		if HasTemplatePlaceholder(u) {
+			t.Errorf("HasTemplatePlaceholder(%q) = true, want false", u)
 		}
 	}
 }

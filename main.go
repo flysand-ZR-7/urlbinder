@@ -24,7 +24,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.1.0"
+var Version = "2.2.0"
 
 type multiFlag []string
 
@@ -44,12 +44,14 @@ func main() {
 		timeout            = flag.Duration("timeout", 20*time.Second, "per-request HTTP timeout")
 		maxSizeMB          = flag.Int64("max-size", 30, "max response body size in MiB")
 		base               = flag.String("base", "", "base URL for relative API paths like api/v1/x")
+		originFlag         = flag.String("origin", "", "app origin URL for binding root-relative API/app routes when scanning CDN JS (e.g. https://target.tld)")
 		proxyURL           = flag.String("proxy", "", "HTTP/SOCKS proxy URL (e.g. http://127.0.0.1:8080)")
 		userAgent          = flag.String("ua", scope.DefaultUserAgent, "custom User-Agent header")
 		silent             = flag.Bool("silent", false, "print only bound URLs (clean for piping)")
 		jsonl              = flag.Bool("jsonl", false, "output JSON Lines with source, category, and metadata")
 		tags               = flag.Bool("tags", false, "display category tags next to bound URLs")
 		catFilter          = flag.String("cat", "", "filter output by comma-separated categories (api,js,sourcemap,config,asset,document,url,other)")
+		matchCodesFlag     = flag.String("mc", "", "filter probed output to comma-separated HTTP status codes (e.g. 200,201,301,302,401,403)")
 		onlyInScope        = flag.Bool("in-scope", false, "emit only in-scope bound URLs")
 		insecure           = flag.Bool("k", false, "skip TLS certificate verification")
 		allowSubs          = flag.Bool("subs", false, "include subdomains of target hosts in scope")
@@ -89,6 +91,29 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
 	}
+	matchCodes, err := output.ParseStatusCodes(*matchCodesFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
+		os.Exit(1)
+	}
+	if len(matchCodes) > 0 && !*probe {
+		*probe = true
+	}
+
+	var appOrigin *url.URL
+	if rawOrigin := strings.TrimSpace(*originFlag); rawOrigin != "" {
+		u, err := url.Parse(rawOrigin)
+		if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
+			fmt.Fprintf(os.Stderr, "[!] invalid -origin URL %q: expected http:// or https:// URL\n", rawOrigin)
+			os.Exit(1)
+		}
+		appOrigin = u
+	}
+
+	extraHosts := splitCSV(*extraScope)
+	if appOrigin != nil {
+		extraHosts = append(extraHosts, appOrigin.Host)
+	}
 
 	maxBytes := *maxSizeMB << 20
 	if maxBytes <= 0 {
@@ -107,14 +132,14 @@ func main() {
 		}
 		pol, err := scope.NewPolicy(scope.Config{
 			TargetURLs:      []string{effectiveSrc},
-			ExtraScopeHosts: splitCSV(*extraScope),
+			ExtraScopeHosts: extraHosts,
 			AllowSubdomains: *allowSubs,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			os.Exit(1)
 		}
-		res, err := runOfflineFile(*localFile, effectiveSrc, *base, maxBytes, pol, os.Stdin)
+		res, err := runOfflineFile(*localFile, effectiveSrc, *base, appOrigin, maxBytes, pol, os.Stdin)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			os.Exit(1)
@@ -145,7 +170,7 @@ func main() {
 
 	pol, err := scope.NewPolicy(scope.Config{
 		TargetURLs:         targets,
-		ExtraScopeHosts:    splitCSV(*extraScope),
+		ExtraScopeHosts:    extraHosts,
 		AllowSubdomains:    *allowSubs,
 		AllowOOSRedirects:  *allowOOSRedirects,
 		RawHeaders:         hdrs,
@@ -166,6 +191,7 @@ func main() {
 		Timeout:      *timeout,
 		MaxBodyBytes: maxBytes,
 		BaseURL:      *base,
+		Origin:       appOrigin,
 		Insecure:     *insecure,
 		ProxyURL:     *proxyURL,
 		SourceMaps:   *sourceMaps,
@@ -191,6 +217,7 @@ func main() {
 		JSONL:       *jsonl,
 		OutFile:     *outFile,
 		Categories:  cats,
+		MatchCodes:  matchCodes,
 		OnlyInScope: *onlyInScope,
 		ShowTags:    *tags,
 		Probed:      *probe,
@@ -268,7 +295,7 @@ func splitCSV(raw string) []string {
 	return out
 }
 
-func runOfflineFile(filePath, rawSrc, baseURL string, maxBytes int64, pol *scope.Policy, stdin io.Reader) (crawler.RunResult, error) {
+func runOfflineFile(filePath, rawSrc, baseURL string, appOrigin *url.URL, maxBytes int64, pol *scope.Policy, stdin io.Reader) (crawler.RunResult, error) {
 	src, err := url.Parse(rawSrc)
 	if err != nil {
 		return crawler.RunResult{}, fmt.Errorf("invalid -src URL %q: %w", rawSrc, err)
@@ -314,6 +341,7 @@ func runOfflineFile(filePath, rawSrc, baseURL string, maxBytes int64, pol *scope
 		}
 		full := binder.Bind(src, norm, binder.Options{
 			BaseURL:   baseURL,
+			Origin:    appOrigin,
 			DocBase:   ext.DocBase,
 			AssetBase: ext.AssetBase,
 		})

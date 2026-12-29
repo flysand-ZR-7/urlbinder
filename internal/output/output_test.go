@@ -67,3 +67,23 @@ func TestWriteSilentDeterministicOrder(t *testing.T) {
 		t.Errorf("got %q, want %q", buf.String(), want)
 	}
 }
+
+func TestMatchStatusCodesFilter(t *testing.T) {
+	mc, err := ParseStatusCodes("200,401,403")
+	if err != nil {
+		t.Fatalf("ParseStatusCodes: %v", err)
+	}
+	findings := []Finding{
+		{URL: "https://target.tld/live", RawPath: "/live", Category: filter.CategoryAPI, InScope: true, Status: 200},
+		{URL: "https://target.tld/missing", RawPath: "/missing", Category: filter.CategoryAPI, InScope: true, Status: 404},
+		{URL: "https://target.tld/protected", RawPath: "/protected", Category: filter.CategoryAPI, InScope: true, Status: 403},
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, nil, findings, Options{Silent: true, MatchCodes: mc}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	want := "https://target.tld/live\nhttps://target.tld/protected\n"
+	if buf.String() != want {
+		t.Errorf("MatchCodes filter got %q, want %q", buf.String(), want)
+	}
+}

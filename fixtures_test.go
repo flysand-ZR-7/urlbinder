@@ -118,7 +118,7 @@ func TestOfflineFileMode(t *testing.T) {
 	}
 
 	// Parse Vite bundle from disk offline.
-	res, err := runOfflineFile(filepath.Join("testdata", "vite_bundle.js"), srcURL, "", 30<<20, pol, nil)
+	res, err := runOfflineFile(filepath.Join("testdata", "vite_bundle.js"), srcURL, "", nil, 30<<20, pol, nil)
 	if err != nil {
 		t.Fatalf("runOfflineFile(disk): %v", err)
 	}
@@ -137,8 +137,14 @@ func TestOfflineFileMode(t *testing.T) {
 		}
 	}
 
-	// Parse from stdin ('-').
-	stdinRes, err := runOfflineFile("-", srcURL, "", 30<<20, pol, strings.NewReader(`fetch("/api/v3/offline-stdin");`))
+	// Parse from stdin ('-') with -origin override for CDN-hosted JS.
+	cdnSrc := "https://assets.target.tld/_next/static/chunks/app.js"
+	appOrigin, _ := url.Parse("https://target.tld")
+	polCDN, err := scope.NewPolicy(scope.Config{TargetURLs: []string{cdnSrc}, ExtraScopeHosts: []string{"target.tld"}})
+	if err != nil {
+		t.Fatalf("NewPolicy(cdn): %v", err)
+	}
+	stdinRes, err := runOfflineFile("-", cdnSrc, "", appOrigin, 30<<20, polCDN, strings.NewReader(`fetch("/api/v3/offline-stdin");`))
 	if err != nil {
 		t.Fatalf("runOfflineFile(stdin): %v", err)
 	}

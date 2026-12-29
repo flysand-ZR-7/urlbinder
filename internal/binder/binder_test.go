@@ -70,3 +70,33 @@ func TestBindEdgeCases(t *testing.T) {
 		t.Errorf("<base href> bare filename: got %q, want %q", got, want)
 	}
 }
+
+func TestBindCDNOriginAndDetection(t *testing.T) {
+	cdnSrc := mustURL(t, "https://assets-netstorage.groww.in/_next/static/chunks/main.js")
+	appOrigin := mustURL(t, "https://groww.in")
+
+	// App/API routes bind to -origin https://groww.in
+	if got, want := Bind(cdnSrc, "/api/v1/login/user", Options{Origin: appOrigin}), "https://groww.in/api/v1/login/user"; got != want {
+		t.Errorf("CDN root-relative API: got %q, want %q", got, want)
+	}
+	if got, want := Bind(cdnSrc, "bff/stocks/gql/bonds", Options{Origin: appOrigin}), "https://groww.in/bff/stocks/gql/bonds"; got != want {
+		t.Errorf("CDN relative API: got %q, want %q", got, want)
+	}
+	// Static CDN chunks stay on the CDN host so -d JS crawling continues working.
+	if got, want := Bind(cdnSrc, "/_next/static/chunks/vendor.js", Options{Origin: appOrigin}), "https://assets-netstorage.groww.in/_next/static/chunks/vendor.js"; got != want {
+		t.Errorf("CDN static chunk: got %q, want %q", got, want)
+	}
+	if got, want := Bind(cdnSrc, "./chunk.js", Options{Origin: appOrigin}), "https://assets-netstorage.groww.in/_next/static/chunks/chunk.js"; got != want {
+		t.Errorf("CDN sibling chunk: got %q, want %q", got, want)
+	}
+
+	if !LooksLikeCDNHost("assets-netstorage.groww.in") || !LooksLikeCDNHost("cdn.example.com") {
+		t.Errorf("expected CDN hosts to be detected")
+	}
+	if LooksLikeCDNHost("groww.in") || LooksLikeCDNHost("api.example.com") {
+		t.Errorf("expected non-CDN hosts not to be flagged")
+	}
+	if got := SuggestAppOrigin("https", "assets-netstorage.groww.in"); got != "https://groww.in" {
+		t.Errorf("SuggestAppOrigin = %q, want https://groww.in", got)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/flysand-ZR-7/urlbinder/internal/filter"
@@ -31,9 +32,31 @@ type Options struct {
 	JSONL       bool
 	OutFile     string
 	Categories  map[filter.Category]bool // nil/empty means include all
+	MatchCodes  map[int]bool             // nil/empty means include all status codes
 	OnlyInScope bool
 	ShowTags    bool
 	Probed      bool
+}
+
+// ParseStatusCodes parses a comma-separated list of HTTP status codes (e.g. "200,201,301,401,403").
+func ParseStatusCodes(raw string) (map[int]bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := make(map[int]bool)
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		code, err := strconv.Atoi(p)
+		if err != nil || code < 100 || code > 599 {
+			return nil, fmt.Errorf("invalid HTTP status code %q in -mc", p)
+		}
+		out[code] = true
+	}
+	return out, nil
 }
 
 // ParseCategories parses a comma-separated list of category names (e.g. "api,js,config").
@@ -72,6 +95,9 @@ func FilterAndSort(rawPaths []string, findings []Finding, opts Options) ([]strin
 			continue
 		}
 		if len(opts.Categories) > 0 && !opts.Categories[f.Category] {
+			continue
+		}
+		if len(opts.MatchCodes) > 0 && !opts.MatchCodes[f.Status] {
 			continue
 		}
 		filtered = append(filtered, f)

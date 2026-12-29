@@ -16,6 +16,9 @@ const paramSentinel = "__URLBINDER_PARAM__"
 type Options struct {
 	// BaseURL overrides the root for non-overlapping relative API paths (e.g. api/v1/users).
 	BaseURL string
+	// Origin overrides the host for root-relative and relative app/API routes when
+	// scanning JS bundles hosted on a separate CDN/static domain (e.g. -origin https://groww.in).
+	Origin *url.URL
 	// DocBase is the resolved HTML <base href="..."> URL, if present in the source document.
 	DocBase *url.URL
 	// AssetBase is an optional JS bundler publicPath (e.g. __webpack_public_path__ or e.p = "/static/app/"),
@@ -46,6 +49,9 @@ func Bind(src *url.URL, rawPath string, opts Options) string {
 	// Root-relative path: /api/trips
 	if strings.HasPrefix(pathPart, "/") {
 		cleaned := cleanURLPath(pathPart)
+		if opts.Origin != nil && !isStaticAssetRoute(cleaned) {
+			return canonicalOrigin(opts.Origin) + cleaned + suffix
+		}
 		return root + cleaned + suffix
 	}
 
@@ -90,11 +96,14 @@ func Bind(src *url.URL, rawPath string, opts Options) string {
 		return aRoot + cleaned + suffix
 	}
 
-	// Remaining relative paths (e.g. api/v1/users): bind under -base or site root.
+	// Remaining relative paths (e.g. api/v1/users): bind under -base, -origin, or site root.
 	if opts.BaseURL != "" {
 		return canonicalizeURL(strings.TrimRight(opts.BaseURL, "/") + "/" + rawPath)
 	}
 	cleaned := cleanURLPath("/" + pathPart)
+	if opts.Origin != nil && !isStaticAssetRoute(cleaned) {
+		return canonicalOrigin(opts.Origin) + cleaned + suffix
+	}
 	return root + cleaned + suffix
 }
 
@@ -145,6 +154,77 @@ func isBundlerAsset(pathPart string) bool {
 		}
 	}
 	return false
+}
+
+func isStaticAssetRoute(cleanedPath string) bool {
+	lower := strings.ToLower(cleanedPath)
+	for _, pre := range []string{"/_next/static/", "/static/chunks/", "/static/js/", "/static/css/"} {
+		if strings.HasPrefix(lower, pre) {
+			return true
+		}
+	}
+	for _, ext := range []string{
+		".js", ".mjs", ".cjs", ".map", ".css", ".scss", ".less",
+		".woff", ".woff2", ".ttf", ".eot", ".otf",
+		".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico",
+		".mp4", ".webm", ".mp3", ".wasm", ".riv",
+	} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// LooksLikeCDNHost reports whether host appears to be a static asset or CDN domain
+// (e.g. assets-netstorage.groww.in, cdn.example.com, static.example.com).
+func LooksLikeCDNHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.IndexByte(h, ':'); idx >= 0 {
+		h = h[:idx]
+	}
+	for _, suf := range []string{
+		".cloudfront.net", ".akamaized.net", ".akamaihd.net",
+		".storage.googleapis.com", ".s3.amazonaws.com",
+		".blob.core.windows.net", ".fastly.net", ".azureedge.net",
+	} {
+		if strings.HasSuffix(h, suf) {
+			return true
+		}
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 3 {
+		return false
+	}
+	first := parts[0]
+	for _, pre := range []string{"assets", "asset", "cdn", "static", "media", "img", "images", "files", "storage"} {
+		if first == pre || strings.HasPrefix(first, pre+"-") || strings.HasPrefix(first, pre+".") || strings.HasSuffix(first, "-"+pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// SuggestAppOrigin suggests a likely apex origin for a CDN subdomain (e.g.
+// assets-netstorage.groww.in -> https://groww.in). Returns "" if not obvious.
+func SuggestAppOrigin(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.IndexByte(h, ':'); idx >= 0 {
+		h = h[:idx]
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	for _, thirdParty := range []string{"cloudfront.net", "akamaized.net", "akamaihd.net", "googleapis.com", "amazonaws.com", "windows.net", "fastly.net", "azureedge.net"} {
+		if strings.HasSuffix(h, thirdParty) {
+			return ""
+		}
+	}
+	if scheme == "" {
+		scheme = "https"
+	}
+	return scheme + "://" + strings.Join(parts[len(parts)-2:], ".")
 }
 
 func splitPathSuffix(raw string) (string, string) {

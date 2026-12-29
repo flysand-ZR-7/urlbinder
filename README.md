@@ -71,6 +71,9 @@ urlbinder -u https://target.tld/app/assets/index.js
 # Offline local file mode (for WAF/Akamai/Cloudflare-protected bundles saved from browser or Burp)
 urlbinder -f index.js -src https://target.tld/app/assets/index.js -o bound.txt
 
+# CDN-hosted JS bundle (e.g. Next.js on assets/cdn host): bind app/API routes to main origin & show only live endpoints
+urlbinder -u https://assets.target.tld/_next/static/chunks/main.js -origin https://target.tld -d 2 -probe -mc 200,201,301,302,401,403
+
 # Target list with recursive JS crawl (depth 2), source maps, and robots/sitemap
 urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt
 
@@ -107,6 +110,7 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `-timeout` | `20s` | Per-request HTTP timeout |
 | `-max-size` | `30` | Max response body size in MiB |
 | `-base` | `""` | Base URL for non-overlapping relative API paths |
+| `-origin` | `""` | App origin URL for binding root-relative API/app routes when scanning CDN-hosted JS (keeps static chunks on the CDN host) |
 | `-H` | — | Custom header `'Name: value'` or host-bound `'host.tld\|Name: value'` (repeatable) |
 | `-header-host` | `""` | Bind plain `-H` headers to these comma-separated hosts |
 | `-allow-global-headers` | `false` | Explicitly allow sending sensitive `-H` headers to multiple hosts |
@@ -115,7 +119,8 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `-follow-oos` | `false` | Allow out-of-scope redirects (unauthorized headers still stripped) |
 | `-sourcemaps` | `false` | Fetch and parse discovered in-scope `.map` source maps |
 | `-robots` | `false` | Fetch `robots.txt` and `sitemap.xml` for in-scope origins |
-| `-probe` | `false` | Probe discovered in-scope URLs for HTTP status, length, and content type |
+| `-probe` | `false` | Probe discovered in-scope URLs for HTTP status, length, and content type (skips templated `{slug}`/`[id]`/`:param` routes) |
+| `-mc` | `""` | Match comma-separated HTTP status codes when probing (implies `-probe`, e.g. `200,201,301,302,401,403`) |
 | `-silent` | `false` | Print only bound URLs (clean for piping) |
 | `-jsonl` | `false` | Output JSON Lines with source file, raw path, category, and metadata |
 | `-tags` | `false` | Show `[category]` tags next to bound URLs |

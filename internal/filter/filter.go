@@ -35,7 +35,7 @@ var AllCategories = []Category{
 }
 
 var (
-	allowed = regexp.MustCompile(`^[A-Za-z0-9_\-./~%@:+?&=#\[\]*,${}]+$`)
+	allowed = regexp.MustCompile(`^[A-Za-z0-9_\-./~%@:+?&=#\[\],{}]+$`)
 
 	// Full URLs including domain names, IPv4, IPv6, localhost, and templated hosts with a path.
 	fullURL = regexp.MustCompile(`(?i)^((https?|wss?):)?//(([A-Za-z0-9\-_]+\.)+[A-Za-z]{2,}|localhost|\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:]+\])(:\d+)?([/?#].*)?$`)
@@ -47,7 +47,7 @@ var (
 	dotPath = regexp.MustCompile(`(?i)^\.(well-known/[^\s]+|env(\.[A-Za-z0-9_\-]+)?|htaccess|htpasswd|git/[^\s]+|gitignore|DS_Store|npmrc|dockerignore)$`)
 
 	// File extensions commonly interesting in web recon and static asset mapping.
-	fileExt = regexp.MustCompile(`(?i)^[A-Za-z0-9_][A-Za-z0-9_\-.~{}]*\.(js|mjs|cjs|jsx|ts|tsx|css|scss|less|map|json|xml|ya?ml|toml|ini|txt|md|html?|php|aspx?|ashx|asmx|axd|jsp|do|action|cfm|cgi|env|bak|old|orig|swp|sql|config|conf|properties|log|pdf|csv|xls|xlsx|doc|docx|zip|tar|gz|tgz|rar|7z|wasm|graphql|gql|wsdl|wadl|proto|pem|key|crt|db|sqlite3?|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|mp3)([?#].*)?$`)
+	fileExt = regexp.MustCompile(`(?i)^[A-Za-z0-9_][A-Za-z0-9_\-.~{}]*\.(js|mjs|cjs|jsx|ts|tsx|css|scss|less|map|json|xml|ya?ml|toml|ini|txt|md|html?|php|aspx?|ashx|asmx|axd|jsp|do|action|cfm|cgi|env|bak|old|orig|swp|sql|config|conf|properties|log|pdf|csv|xls|xlsx|doc|docx|zip|tar|gz|tgz|rar|7z|wasm|graphql|gql|wsdl|wadl|proto|pem|key|crt|db|sqlite3?|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|riv)([?#].*)?$`)
 
 	// Multi-segment relative path like assets/x.css or api/v1/users.
 	relative = regexp.MustCompile(`^[A-Za-z0-9_\-{][A-Za-z0-9_\-.{}]*/[^ ]*$`)
@@ -61,7 +61,14 @@ var (
 	// Pure base64-looking tokens containing '/' and '+' or '='.
 	base64Blob = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}/[A-Za-z0-9+/=]{8,}$`)
 
+	// Redux/Flux action constants & error enum codes like FD/GET_FD_ORDER_DATA or PaymentsError/INCORRECT_VPA.
+	actionEnum = regexp.MustCompile(`^[A-Za-z0-9_]+/[A-Z][A-Z0-9_]{2,}$`)
+
+	// Template route parameters: {slug}, {param}, [searchId], :slug, :path+
+	templateSegment = regexp.MustCompile(`\{[A-Za-z0-9_\-]+\}|/\[[A-Za-z0-9_\-.]+\]|/:[A-Za-z_][A-Za-z0-9_]*\+?(?:/|$|\?)`)
+
 	hasAlnum = regexp.MustCompile(`[A-Za-z0-9]`)
+	hasLower = regexp.MustCompile(`[a-z]`)
 )
 
 var xmlNamespaces = []string{
@@ -142,12 +149,58 @@ var npmInternalPrefixes = []string{
 	"webpack/",
 }
 
+var nextVirtualRoutes = map[string]bool{
+	"/_app":       true,
+	"/_document":  true,
+	"/_error":     true,
+	"/_not-found": true,
+}
+
+// Firebase JS SDK error codes (e.g. auth/user-not-found, auth/network-request-failed).
+var sdkErrorCodes = map[string]bool{
+	"auth/multi-factor-auth-required": true,
+	"auth/network-request-failed":     true,
+	"auth/no-auth-event":              true,
+	"auth/user-disabled":              true,
+	"auth/user-not-found":             true,
+	"auth/user-token-expired":         true,
+	"auth/wrong-password":             true,
+	"auth/invalid-email":              true,
+	"auth/invalid-credential":         true,
+	"auth/email-already-in-use":       true,
+	"auth/too-many-requests":          true,
+	"auth/popup-closed-by-user":       true,
+	"auth/popup-blocked":              true,
+	"auth/operation-not-allowed":      true,
+	"auth/requires-recent-login":      true,
+	"auth/weak-password":              true,
+	"auth/account-exists-with-different-credential": true,
+	"auth/cancelled-popup-request":    true,
+	"auth/internal-error":             true,
+	"auth/invalid-api-key":            true,
+	"auth/invalid-user-token":         true,
+	"auth/argument-error":             true,
+}
+
+// HasTemplatePlaceholder reports whether u contains unresolved route/template
+// placeholders such as {param}, {slug}, [searchId], or :city.
+func HasTemplatePlaceholder(u string) bool {
+	if strings.Contains(u, "{param}") {
+		return true
+	}
+	return templateSegment.MatchString(u)
+}
+
 // Normalize cleans a candidate string before validation and binding.
 func Normalize(p string) string {
 	p = strings.TrimSpace(p)
 	// Template/concat pattern like `{param}/api/v1/users` -> `/api/v1/users`.
 	if strings.HasPrefix(p, "{param}/") {
 		p = p[len("{param}"):]
+	}
+	// Strip dangling empty query marker like `/all?` or `/api/v1/pricing?`.
+	if strings.HasSuffix(p, "?") && len(p) > 1 {
+		p = strings.TrimSuffix(p, "?")
 	}
 	return p
 }
@@ -255,7 +308,11 @@ func IsEndpoint(p string) bool {
 		return false
 	case isNPMInternal(p):
 		return false
-	case commonSlashNoise[lower]:
+	case commonSlashNoise[lower] || commonSlashNoise[strings.TrimPrefix(lower, "/")]:
+		return false
+	case sdkErrorCodes[lower]:
+		return false
+	case actionEnum.MatchString(splitPathOnly(p)):
 		return false
 	case noise.MatchString(p):
 		return false
@@ -269,8 +326,22 @@ func IsEndpoint(p string) bool {
 		if strings.HasPrefix(p, "/=") || strings.HasPrefix(p, "/*") || strings.HasPrefix(p, "/+") {
 			return false
 		}
-		// Reject 2-char regex flag strings like "/g", "/i", "/m" unless query.
+		// Reject 2-char regex flag strings like "/g", "/i", "/m".
 		if len(p) == 2 {
+			return false
+		}
+		pathOnly := splitPathOnly(p)
+		if nextVirtualRoutes[strings.ToLower(pathOnly)] {
+			return false
+		}
+		// Reject single-letter two-segment paths like "/a/b", "/a/i".
+		trimmed := strings.Trim(pathOnly, "/")
+		if parts := strings.Split(trimmed, "/"); len(parts) == 2 && len(parts[0]) == 1 && len(parts[1]) == 1 {
+			return false
+		}
+		// Reject single-segment ALL_CAPS constants like "/USD", "/TGT", "/SENTRY_OPTIONAL_PREFIX", "/SENTRY_OPTIONAL_PREFIX{param}".
+		noParam := strings.ReplaceAll(trimmed, "{param}", "")
+		if !strings.Contains(trimmed, "/") && noParam != "" && !hasLower.MatchString(noParam) && !strings.Contains(noParam, ".") {
 			return false
 		}
 		return true
@@ -282,13 +353,27 @@ func IsEndpoint(p string) bool {
 		return true
 	}
 	if relative.MatchString(p) {
-		// Reject trailing comma or bare single-letter/single-letter pairs like "a/b"
 		pathOnly := splitPathOnly(p)
 		if strings.HasSuffix(pathOnly, ",") {
 			return false
 		}
+		// Relative paths without leading '/', './', '../', or file extension that
+		// start with an uppercase letter or '_' are almost always UI labels
+		// (Buy/Sell, Bonus/Split, CEO/MD), UA strings (Deno/, Bun/, Trident/,
+		// Node.js/), protocol tokens (NATS/1.0, TLS/SSL), or internal prefixes (_PROOF/).
+		if (pathOnly[0] >= 'A' && pathOnly[0] <= 'Z') || pathOnly[0] == '_' {
+			return false
+		}
 		parts := strings.Split(pathOnly, "/")
+		// Drop single-segment trailing-slash tokens like "axios/" or single-letter
+		// pairs like "a/b" or SDK version strings like "axios/{param}" / "b/{param}/o".
+		if len(parts) == 2 && (parts[1] == "" || parts[1] == "{param}") {
+			return false
+		}
 		if len(parts) == 2 && len(parts[0]) == 1 && len(parts[1]) == 1 {
+			return false
+		}
+		if len(parts) >= 2 && len(parts[0]) == 1 && parts[1] == "{param}" {
 			return false
 		}
 		return true

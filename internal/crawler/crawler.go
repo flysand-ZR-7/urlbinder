@@ -33,6 +33,7 @@ type Config struct {
 	Timeout      time.Duration
 	MaxBodyBytes int64
 	BaseURL      string
+	Origin       *url.URL
 	Insecure     bool
 	ProxyURL     string
 	SourceMaps   bool
@@ -225,6 +226,8 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		queue           []string
 		extraQueue      []string
 		originsForRobot = make(map[string]bool)
+		warnedCDN       = make(map[string]bool)
+		skippedTempl    = 0
 	)
 
 	for _, raw := range seeds {
@@ -232,10 +235,22 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		if clean == "" {
 			continue
 		}
+		if filter.HasTemplatePlaceholder(clean) {
+			skippedTempl++
+			continue
+		}
 		u, err := url.Parse(clean)
 		if err != nil || !c.cfg.Policy.InScope(u) {
 			c.logErr("[!] skipping invalid or out-of-scope target: %s\n", raw)
 			continue
+		}
+		if c.cfg.Origin == nil && !warnedCDN[u.Host] && binder.LooksLikeCDNHost(u.Hostname()) {
+			warnedCDN[u.Host] = true
+			if suggested := binder.SuggestAppOrigin(u.Scheme, u.Hostname()); suggested != "" {
+				c.logErr("[*] hint: %s looks like a CDN/static host; pass -origin %s to bind app/API routes to the main site\n", u.Hostname(), suggested)
+			} else {
+				c.logErr("[*] hint: %s looks like a CDN/static host; pass -origin https://<app-host> to bind app/API routes to the main site\n", u.Hostname())
+			}
 		}
 		if !seenCrawl[clean] {
 			seenCrawl[clean] = true
@@ -253,6 +268,9 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 			}
 		}
 	}
+	if skippedTempl > 0 {
+		c.logErr("[*] skipped %d templated seed URLs containing unresolved placeholders ({param}/{slug}/[id]/:param)\n", skippedTempl)
+	}
 
 	recordPath := func(raw string, src *url.URL, docBase, assetBase *url.URL, forceCategory filter.Category) (string, bool) {
 		norm := filter.Normalize(raw)
@@ -265,6 +283,7 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		}
 		full := binder.Bind(src, norm, binder.Options{
 			BaseURL:   c.cfg.BaseURL,
+			Origin:    c.cfg.Origin,
 			DocBase:   docBase,
 			AssetBase: assetBase,
 		})
@@ -352,10 +371,11 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 				for _, sm := range allMaps {
 					smFull := binder.Bind(resp.finalURL, sm, binder.Options{
 						BaseURL:   c.cfg.BaseURL,
+						Origin:    c.cfg.Origin,
 						DocBase:   ext.DocBase,
 						AssetBase: ext.AssetBase,
 					})
-					if smFull == "" || strings.Contains(smFull, "{param}") {
+					if smFull == "" || filter.HasTemplatePlaceholder(smFull) {
 						continue
 					}
 					recordPath(sm, resp.finalURL, ext.DocBase, ext.AssetBase, filter.CategorySourceMap)
@@ -455,7 +475,7 @@ probeLoop:
 			break probeLoop
 		}
 		// Never probe out-of-scope URLs or unresolved template placeholders.
-		if !findings[i].InScope || strings.Contains(findings[i].URL, "{param}") {
+		if !findings[i].InScope || filter.HasTemplatePlaceholder(findings[i].URL) {
 			continue
 		}
 		select {
@@ -524,7 +544,7 @@ func (c *Crawler) doProbe(ctx context.Context, method, rawURL string) (int, int6
 }
 
 func shouldCrawlJS(full string, pol *scope.Policy) bool {
-	if strings.Contains(full, "{param}") {
+	if filter.HasTemplatePlaceholder(full) {
 		return false
 	}
 	u, err := url.Parse(full)
