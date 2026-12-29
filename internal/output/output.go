@@ -20,6 +20,7 @@ type Finding struct {
 	RawPath       string          `json:"raw_path"`
 	Source        string          `json:"source"`
 	Category      filter.Category `json:"category"`
+	Depth         int             `json:"depth"`
 	InScope       bool            `json:"in_scope"`
 	Status        int             `json:"status,omitempty"`
 	ContentLength int64           `json:"content_length,omitempty"`

@@ -20,6 +20,7 @@ import (
 	"github.com/flysand-ZR-7/urlbinder/internal/filter"
 	"github.com/flysand-ZR-7/urlbinder/internal/output"
 	"github.com/flysand-ZR-7/urlbinder/internal/scope"
+	"github.com/flysand-ZR-7/urlbinder/internal/tree"
 )
 
 const maxSitemapsPerRun = 20
@@ -44,10 +45,19 @@ type Config struct {
 	ErrWriter    io.Writer
 }
 
-// RunResult holds all deduplicated raw paths and bound findings from a run.
+// RunResult holds all deduplicated raw paths, bound findings, and the
+// hierarchical discovery tree from a run.
 type RunResult struct {
-	RawPaths []string
-	Findings []output.Finding
+	RawPaths     []string
+	Findings     []output.Finding
+	TreeRoots    []*tree.Node
+	DepthReached int
+	TotalCrawled int
+}
+
+type crawlItem struct {
+	url  string
+	node *tree.Node
 }
 
 // Crawler executes bounded HTTP fetching, extraction, and probing.
@@ -223,11 +233,15 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		seenSourceMap   = make(map[string]bool)
 		seenSitemap     = make(map[string]bool)
 		sitemapCount    = 0
-		queue           []string
-		extraQueue      []string
+		queue           []crawlItem
+		extraQueue      []crawlItem
+		treeRoots       []*tree.Node
+		robotsByOrigin  = make(map[string]*tree.Node)
 		originsForRobot = make(map[string]bool)
 		warnedCDN       = make(map[string]bool)
 		skippedTempl    = 0
+		depthReached    = 0
+		totalCrawled    = 0
 	)
 
 	for _, raw := range seeds {
@@ -254,7 +268,14 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		}
 		if !seenCrawl[clean] {
 			seenCrawl[clean] = true
-			queue = append(queue, clean)
+			rootNode := &tree.Node{
+				ID:      clean,
+				Display: clean,
+				Kind:    tree.KindSeed,
+				Depth:   0,
+			}
+			treeRoots = append(treeRoots, rootNode)
+			queue = append(queue, crawlItem{url: clean, node: rootNode})
 		}
 		if c.cfg.Robots {
 			orig := binder.CanonicalOrigin(u)
@@ -263,7 +284,15 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 				robotsURL := orig + "/robots.txt"
 				if !seenCrawl[robotsURL] {
 					seenCrawl[robotsURL] = true
-					extraQueue = append(extraQueue, robotsURL)
+					robotsNode := &tree.Node{
+						ID:      robotsURL,
+						Display: robotsURL,
+						Kind:    tree.KindRobots,
+						Depth:   0,
+					}
+					treeRoots = append(treeRoots, robotsNode)
+					robotsByOrigin[orig] = robotsNode
+					extraQueue = append(extraQueue, crawlItem{url: robotsURL, node: robotsNode})
 				}
 			}
 		}
@@ -272,27 +301,22 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		c.logErr("[*] skipped %d templated seed URLs containing unresolved placeholders ({param}/{slug}/[id]/:param)\n", skippedTempl)
 	}
 
-	recordPath := func(raw string, src *url.URL, docBase, assetBase *url.URL, forceCategory filter.Category) (string, bool) {
-		norm := filter.Normalize(raw)
+	recordPath := func(raw string, src *url.URL, docBase, assetBase *url.URL, forceCategory filter.Category, depth int) (norm, full string, cat filter.Category, inScope, ok bool) {
+		norm = filter.Normalize(raw)
 		if !filter.IsEndpoint(norm) {
-			return "", false
+			return "", "", "", false, false
 		}
 		if !seenPath[norm] {
 			seenPath[norm] = true
 			paths = append(paths, norm)
 		}
-		full := binder.Bind(src, norm, binder.Options{
+		full = binder.Bind(src, norm, binder.Options{
 			BaseURL:   c.cfg.BaseURL,
 			Origin:    c.cfg.Origin,
 			DocBase:   docBase,
 			AssetBase: assetBase,
 		})
-		if seenFull[full] {
-			return full, false
-		}
-		seenFull[full] = true
-
-		cat := forceCategory
+		cat = forceCategory
 		if cat == "" {
 			cat = filter.Classify(full)
 			if cat == filter.CategoryOther || cat == filter.CategoryURL {
@@ -301,25 +325,28 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 				}
 			}
 		}
-		inScope := false
 		if u, err := url.Parse(full); err == nil {
 			inScope = c.cfg.Policy.InScope(u)
 		}
-		findings = append(findings, output.Finding{
-			URL:      full,
-			RawPath:  norm,
-			Source:   src.String(),
-			Category: cat,
-			InScope:  inScope,
-		})
-		return full, true
+		if !seenFull[full] {
+			seenFull[full] = true
+			findings = append(findings, output.Finding{
+				URL:      full,
+				RawPath:  norm,
+				Source:   src.String(),
+				Category: cat,
+				Depth:    depth,
+				InScope:  inScope,
+			})
+		}
+		return norm, full, cat, inScope, true
 	}
 
-	processBatch := func(targets []string, allowNextJS bool) (nextJS []string, nextAux []string) {
+	processBatch := func(items []crawlItem, allowNextJS bool) (nextJS []crawlItem, nextAux []crawlItem) {
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, c.cfg.Threads)
 	batchLoop:
-		for _, target := range targets {
+		for _, item := range items {
 			if ctx.Err() != nil {
 				break batchLoop
 			}
@@ -329,21 +356,25 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 				break batchLoop
 			}
 			wg.Add(1)
-			go func(target string) {
+			go func(item crawlItem) {
 				defer func() {
 					<-sem
 					wg.Done()
 				}()
 
-				resp, err := c.fetch(ctx, target)
+				resp, err := c.fetch(ctx, item.url)
 				if err != nil {
 					if !errors.Is(err, context.Canceled) {
-						c.logErr("[!] %s: %v\n", target, err)
+						c.logErr("[!] %s: %v\n", item.url, err)
 					}
+					mu.Lock()
+					totalCrawled++
+					item.node.Error = err.Error()
+					mu.Unlock()
 					return
 				}
 				if resp.truncated && c.cfg.Verbose {
-					c.logErr("[*] %s: response truncated at %d bytes\n", target, c.cfg.MaxBodyBytes)
+					c.logErr("[*] %s: response truncated at %d bytes\n", item.url, c.cfg.MaxBodyBytes)
 				}
 
 				ext := extractor.Extract(resp.body, resp.contentType, resp.finalURL)
@@ -353,16 +384,46 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 				mu.Lock()
 				defer mu.Unlock()
 
+				totalCrawled++
+				if (item.node.Kind == tree.KindSeed || item.node.Kind == tree.KindJS) && item.node.Depth > depthReached {
+					depthReached = item.node.Depth
+				}
+				if ext.DocBase != nil {
+					item.node.DocBase = ext.DocBase.String()
+				}
+
+				seenNodeBound := make(map[string]bool)
+
 				for _, p := range ext.Paths {
-					full, _ := recordPath(p, resp.finalURL, ext.DocBase, ext.AssetBase, "")
-					if full == "" || !allowNextJS {
+					norm, full, cat, inScope, ok := recordPath(p, resp.finalURL, ext.DocBase, ext.AssetBase, "", item.node.Depth)
+					if !ok || full == "" {
+						continue
+					}
+					if !seenNodeBound[full] {
+						seenNodeBound[full] = true
+						item.node.Entries = append(item.node.Entries, tree.Entry{
+							RawPath:  norm,
+							BoundURL: full,
+							Category: cat,
+							InScope:  inScope,
+						})
+					}
+					if !allowNextJS {
 						continue
 					}
 					if shouldCrawlJS(full, c.cfg.Policy) {
 						crawlURL := binder.StripFragment(full)
 						if !seenCrawl[crawlURL] {
 							seenCrawl[crawlURL] = true
-							nextJS = append(nextJS, crawlURL)
+							child := &tree.Node{
+								ID:      crawlURL,
+								Display: crawlURL,
+								RawRef:  norm,
+								Kind:    tree.KindJS,
+								Depth:   item.node.Depth + 1,
+							}
+							item.node.Children = append(item.node.Children, child)
+							nextJS = append(nextJS, crawlItem{url: crawlURL, node: child})
 						}
 					}
 				}
@@ -378,14 +439,31 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 					if smFull == "" || filter.HasTemplatePlaceholder(smFull) {
 						continue
 					}
-					recordPath(sm, resp.finalURL, ext.DocBase, ext.AssetBase, filter.CategorySourceMap)
+					norm, full, cat, inScope, ok := recordPath(sm, resp.finalURL, ext.DocBase, ext.AssetBase, filter.CategorySourceMap, item.node.Depth)
+					if ok && !seenNodeBound[full] {
+						seenNodeBound[full] = true
+						item.node.Entries = append(item.node.Entries, tree.Entry{
+							RawPath:  norm,
+							BoundURL: full,
+							Category: cat,
+							InScope:  inScope,
+						})
+					}
 					if c.cfg.SourceMaps {
 						u, err := url.Parse(smFull)
 						crawlSM := binder.StripFragment(smFull)
 						if err == nil && c.cfg.Policy.InScope(u) && !seenSourceMap[crawlSM] && !seenCrawl[crawlSM] {
 							seenSourceMap[crawlSM] = true
 							seenCrawl[crawlSM] = true
-							nextAux = append(nextAux, crawlSM)
+							smChild := &tree.Node{
+								ID:      crawlSM,
+								Display: crawlSM,
+								RawRef:  sm,
+								Kind:    tree.KindSourceMap,
+								Depth:   item.node.Depth,
+							}
+							item.node.Children = append(item.node.Children, smChild)
+							nextAux = append(nextAux, crawlItem{url: crawlSM, node: smChild})
 						}
 					}
 				}
@@ -400,18 +478,26 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 							seenSitemap[crawlSM] = true
 							seenCrawl[crawlSM] = true
 							sitemapCount++
-							nextAux = append(nextAux, crawlSM)
+							sChild := &tree.Node{
+								ID:      crawlSM,
+								Display: crawlSM,
+								RawRef:  sm,
+								Kind:    tree.KindSitemap,
+								Depth:   item.node.Depth,
+							}
+							item.node.Children = append(item.node.Children, sChild)
+							nextAux = append(nextAux, crawlItem{url: crawlSM, node: sChild})
 						}
 					}
 				}
-			}(target)
+			}(item)
 		}
 		wg.Wait()
 		return nextJS, nextAux
 	}
 
 	// Main depth-limited crawl loop.
-	var auxPending []string
+	var auxPending []crawlItem
 	auxPending = append(auxPending, extraQueue...)
 
 	for level := 0; level <= c.cfg.Depth && len(queue) > 0; level++ {
@@ -436,14 +522,25 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 	// If -robots was enabled and no sitemap was declared in robots.txt, try
 	// /sitemap.xml once per origin.
 	if c.cfg.Robots && ctx.Err() == nil {
-		var fallbackSitemaps []string
+		var fallbackSitemaps []crawlItem
 		for orig := range originsForRobot {
 			smURL := orig + "/sitemap.xml"
 			if !seenSitemap[smURL] && !seenCrawl[smURL] && sitemapCount < maxSitemapsPerRun {
 				seenSitemap[smURL] = true
 				seenCrawl[smURL] = true
 				sitemapCount++
-				fallbackSitemaps = append(fallbackSitemaps, smURL)
+				sNode := &tree.Node{
+					ID:      smURL,
+					Display: smURL,
+					Kind:    tree.KindSitemap,
+					Depth:   0,
+				}
+				if rn, ok := robotsByOrigin[orig]; ok {
+					rn.Children = append(rn.Children, sNode)
+				} else {
+					treeRoots = append(treeRoots, sNode)
+				}
+				fallbackSitemaps = append(fallbackSitemaps, crawlItem{url: smURL, node: sNode})
 			}
 		}
 		if len(fallbackSitemaps) > 0 {
@@ -457,11 +554,37 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 	// Optional live status check on discovered in-scope URLs.
 	if c.cfg.Probe && ctx.Err() == nil && len(findings) > 0 {
 		c.probeFindings(ctx, findings)
+		statusByURL := make(map[string]int, len(findings))
+		for _, f := range findings {
+			if f.Status > 0 {
+				statusByURL[f.URL] = f.Status
+			}
+		}
+		for _, root := range treeRoots {
+			propagateStatuses(root, statusByURL)
+		}
 	}
 
 	return RunResult{
-		RawPaths: paths,
-		Findings: findings,
+		RawPaths:     paths,
+		Findings:     findings,
+		TreeRoots:    treeRoots,
+		DepthReached: depthReached,
+		TotalCrawled: totalCrawled,
+	}
+}
+
+func propagateStatuses(n *tree.Node, statusByURL map[string]int) {
+	if n == nil {
+		return
+	}
+	for i := range n.Entries {
+		if st, ok := statusByURL[n.Entries[i].BoundURL]; ok {
+			n.Entries[i].Status = st
+		}
+	}
+	for _, ch := range n.Children {
+		propagateStatuses(ch, statusByURL)
 	}
 }
 

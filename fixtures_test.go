@@ -12,6 +12,7 @@ import (
 	"github.com/flysand-ZR-7/urlbinder/internal/extractor"
 	"github.com/flysand-ZR-7/urlbinder/internal/filter"
 	"github.com/flysand-ZR-7/urlbinder/internal/scope"
+	"github.com/flysand-ZR-7/urlbinder/internal/tree"
 )
 
 func runFixture(t *testing.T, fixturePath, srcURL, contentType, baseFlag string) []string {
@@ -150,5 +151,17 @@ func TestOfflineFileMode(t *testing.T) {
 	}
 	if len(stdinRes.Findings) != 1 || stdinRes.Findings[0].URL != "https://target.tld/api/v3/offline-stdin" {
 		t.Fatalf("unexpected stdin findings: %+v", stdinRes.Findings)
+	}
+	if len(res.TreeRoots) != 1 || res.TreeRoots[0].Kind != tree.KindOffline {
+		t.Fatalf("expected offline TreeRoot, got %+v", res.TreeRoots)
+	}
+	treeOut := tree.Render(tree.Report{
+		Version:      "2.3.0",
+		TotalBound:   len(res.Findings),
+		TotalCrawled: res.TotalCrawled,
+		Roots:        res.TreeRoots,
+	}, nil)
+	if !strings.Contains(treeOut, "[depth 0 | offline]") || !strings.Contains(treeOut, "/api/trips -> https://target.tld/api/trips") {
+		t.Errorf("unexpected offline tree output:\n%s", treeOut)
 	}
 }

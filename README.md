@@ -19,7 +19,7 @@
   - **Blocks out-of-scope redirects by default** (zero packets leave scope unless `-follow-oos` is explicitly passed).
   - **Host-bound custom headers:** Automatically binds `-H` headers to single-host targets, supports per-host syntax (`-H "api.target.tld|Authorization: Bearer ..."` and `-header-host`), strips unauthorized headers on cross-host redirects, and refuses to leak sensitive auth headers (`Cookie`, `Authorization`, `X-Api-Key`, etc.) across multiple distinct hosts.
 - **Deep Coverage:** Recursive in-scope JS crawling (`-d`), source map discovery & parsing (`-sourcemaps`, including inline `data:` base64 maps, `//# sourceMappingURL`, `SourceMap`/`X-SourceMap` headers, and `sourcesContent`), `robots.txt` + `sitemap.xml` harvesting (`-robots`), and `stdin` pipeline support.
-- **Pipeline-Ready Output:** Deterministically sorted output in plain text, `-silent` mode (for piping into `httpx`/`nuclei`), or `-jsonl` (with `source`, `raw_path`, `category`, `in_scope`, and optional `-probe` HTTP status/length/content-type).
+- **Pipeline-Ready Output & Discovery Tree Logs:** Deterministically sorted output in plain text, `-silent` mode (for piping into `httpx`/`nuclei`), or `-jsonl` (with `source`, `raw_path`, `category`, `depth`, `in_scope`, and optional `-probe` HTTP status/length/content-type). Every run automatically writes a box-drawing `.tree.log` file showing exact provenance (which URL or local file collected each raw path -> bound URL) and crawl depth!
 
 ---
 
@@ -103,7 +103,10 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `-l` | `""` | File with one URL per line (`-` for stdin) |
 | `-f` | `""` | Parse a local JS/HTML/`.map`/`robots.txt`/`sitemap.xml` file offline (`-` for stdin) |
 | `-src` | `""` | Original source URL for binding paths extracted from `-f` |
-| `-o` | `""` | Save output to file (`0600` permissions) |
+| `-o` | `""` | Save output to file (`0600` permissions); also derives `<output>.tree.log` automatically |
+| `-tree` | auto | Custom path for the discovery tree log file (auto-created on every run by default) |
+| `-no-tree` | `false` | Disable automatic discovery tree log file creation |
+| `-print-tree` | `false` | Also print the discovery tree directly to stdout |
 | `-d` | `0` | Follow discovered in-scope JS N levels deep |
 | `-c` | `5` | Concurrent worker count |
 | `-rl` | `10` | Max requests per second (`0` = unlimited) |
@@ -131,6 +134,32 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `-k` | `false` | Skip TLS certificate verification |
 | `-v` | `false` | Verbose diagnostics on stderr |
 | `-version` | `false` | Print version and exit |
+
+---
+
+## Discovery Tree Log
+
+Every `urlbinder` run (`-u`, `-l`, `stdin`, or offline `-f`) automatically writes a structured `.tree.log` file (named `<output>.tree.log` when `-o` is set, or `urlbinder_<host>_<timestamp>.tree.log` otherwise; override with `-tree <path>`, print to terminal with `-print-tree`, or disable with `-no-tree`):
+
+```text
+urlbinder v2.3.0 — Discovery Tree Log
+Generated : 2026-12-29T20:55:00+05:30
+Input     : -u https://target.tld/index.html
+Scope     : target.tld
+Depth     : max=2 | reached=2
+Summary   : 12 bound URLs | 6 nodes scanned
+============================================================================
+
+[depth 0] https://target.tld/index.html (<base href="https://target.tld/app/">) (1 paths)
+└── [depth 1] assets/index.js -> https://target.tld/app/assets/index.js (7 paths)
+    ├── [depth 2] ./chunk.js -> https://target.tld/app/assets/chunk.js (1 paths)
+    │   └── [api      ] /api/v2/admin/export -> https://target.tld/api/v2/admin/export  [200]
+    ├── [depth 1 | sourcemap] index.js.map -> https://target.tld/app/assets/index.js.map (2 paths)
+    │   └── [api      ] /internal/metrics -> https://target.tld/internal/metrics
+    ├── [api      ] /api/v1/trips -> https://target.tld/api/v1/trips  [200]
+    ├── [api      ] api/v1/users -> https://target.tld/api/v1/users  [200]
+    └── [url      ] https://partner.tld/external-api  [OOS]
+```
 
 ---
 

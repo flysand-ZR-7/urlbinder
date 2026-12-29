@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/flysand-ZR-7/urlbinder/internal/filter"
 	"github.com/flysand-ZR-7/urlbinder/internal/output"
 	"github.com/flysand-ZR-7/urlbinder/internal/scope"
+	"github.com/flysand-ZR-7/urlbinder/internal/tree"
 )
 
 func TestEndToEndViteCrawlSourceMapsRobotsProbeAndOOSBlock(t *testing.T) {
@@ -155,5 +157,35 @@ func TestEndToEndViteCrawlSourceMapsRobotsProbeAndOOSBlock(t *testing.T) {
 	// 6. Verify category tagging.
 	if got := catByURL[target.URL+"/app/assets/index.js.map"]; got != filter.CategorySourceMap {
 		t.Errorf("category for .map = %q, want sourcemap", got)
+	}
+
+	// 7. Verify hierarchical discovery tree & depth tracking.
+	if res.DepthReached != 2 {
+		t.Errorf("DepthReached = %d, want 2", res.DepthReached)
+	}
+	if len(res.TreeRoots) == 0 {
+		t.Fatalf("expected non-empty TreeRoots")
+	}
+	renderedTree := tree.Render(tree.Report{
+		Version:      "2.3.0",
+		MaxDepth:     2,
+		DepthReached: res.DepthReached,
+		TotalBound:   len(res.Findings),
+		TotalCrawled: res.TotalCrawled,
+		Roots:        res.TreeRoots,
+	}, nil)
+	for _, want := range []string{
+		"[depth 0] " + target.URL + "/index.html",
+		"[depth 1] assets/index.js -> " + target.URL + "/app/assets/index.js",
+		"[depth 2] ./chunk.js -> " + target.URL + "/app/assets/chunk.js",
+		"/api/v2/admin/export -> " + target.URL + "/api/v2/admin/export",
+		"[depth 1 | sourcemap] index.js.map -> " + target.URL + "/app/assets/index.js.map",
+		"[aux | robots.txt] " + target.URL + "/robots.txt",
+		"[aux | sitemap]",
+		"[ERROR:",
+	} {
+		if !strings.Contains(renderedTree, want) {
+			t.Errorf("E2E tree missing %q\n---TREE---\n%s", want, renderedTree)
+		}
 	}
 }

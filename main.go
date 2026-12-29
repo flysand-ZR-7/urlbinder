@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,10 +22,11 @@ import (
 	"github.com/flysand-ZR-7/urlbinder/internal/filter"
 	"github.com/flysand-ZR-7/urlbinder/internal/output"
 	"github.com/flysand-ZR-7/urlbinder/internal/scope"
+	"github.com/flysand-ZR-7/urlbinder/internal/tree"
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.2.0"
+var Version = "2.3.0"
 
 type multiFlag []string
 
@@ -38,6 +40,9 @@ func main() {
 		localFile          = flag.String("f", "", "parse a local JS/HTML/.map/robots/sitemap file offline (use '-' for stdin)")
 		srcURL             = flag.String("src", "", "original source URL for binding paths extracted from -f")
 		outFile            = flag.String("o", "", "save output to file")
+		treeFile           = flag.String("tree", "", "custom path for discovery tree log file (auto-created on every run by default)")
+		noTree             = flag.Bool("no-tree", false, "disable automatic discovery tree log file creation")
+		printTree          = flag.Bool("print-tree", false, "print the discovery tree to stdout")
 		depth              = flag.Int("d", 0, "follow discovered in-scope JS N levels deep")
 		threads            = flag.Int("c", 5, "concurrent requests")
 		rate               = flag.Int("rl", 10, "max requests per second (0 = unlimited)")
@@ -120,6 +125,8 @@ func main() {
 		maxBytes = 30 << 20
 	}
 
+	entryFilter := buildTreeFilter(cats, matchCodes, *onlyInScope)
+
 	// Offline local file mode (-f <file> -src <url>): zero network requests.
 	if strings.TrimSpace(*localFile) != "" {
 		effectiveSrc := strings.TrimSpace(*srcURL)
@@ -155,6 +162,31 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			os.Exit(1)
 		}
+		originStr := ""
+		if appOrigin != nil {
+			originStr = appOrigin.String()
+		}
+		label := filepath.Base(*localFile)
+		if *localFile == "-" {
+			if u, err := url.Parse(effectiveSrc); err == nil && u.Hostname() != "" {
+				label = u.Hostname()
+			} else {
+				label = "stdin"
+			}
+		}
+		rep := tree.Report{
+			Version:      Version,
+			GeneratedAt:  time.Now(),
+			InputDesc:    fmt.Sprintf("-f %s (src: %s)", *localFile, effectiveSrc),
+			ScopeHosts:   pol.ScopeHosts(),
+			Origin:       originStr,
+			MaxDepth:     0,
+			DepthReached: 0,
+			TotalBound:   len(res.Findings),
+			TotalCrawled: res.TotalCrawled,
+			Roots:        res.TreeRoots,
+		}
+		emitTree(rep, *treeFile, *outFile, label, *noTree, *printTree, *silent, entryFilter)
 		return
 	}
 
@@ -225,6 +257,25 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
 	}
+
+	originStr := ""
+	if appOrigin != nil {
+		originStr = appOrigin.String()
+	}
+	inputDesc, label := describeInput(*one, *list, targets)
+	rep := tree.Report{
+		Version:      Version,
+		GeneratedAt:  time.Now(),
+		InputDesc:    inputDesc,
+		ScopeHosts:   pol.ScopeHosts(),
+		Origin:       originStr,
+		MaxDepth:     *depth,
+		DepthReached: res.DepthReached,
+		TotalBound:   len(res.Findings),
+		TotalCrawled: res.TotalCrawled,
+		Roots:        res.TreeRoots,
+	}
+	emitTree(rep, *treeFile, *outFile, label, *noTree, *printTree, *silent, entryFilter)
 }
 
 func readTargets(one, list string, stdin *os.File) ([]string, error) {
@@ -330,6 +381,21 @@ func runOfflineFile(filePath, rawSrc, baseURL string, appOrigin *url.URL, maxByt
 		seenFull = make(map[string]bool)
 	)
 
+	rootDisplay := "file: " + filePath
+	if filePath == "-" {
+		rootDisplay = "stdin"
+	}
+	rootNode := &tree.Node{
+		ID:        rootDisplay,
+		Display:   rootDisplay,
+		SourceURL: src.String(),
+		Kind:      tree.KindOffline,
+		Depth:     0,
+	}
+	if ext.DocBase != nil {
+		rootNode.DocBase = ext.DocBase.String()
+	}
+
 	record := func(raw string, forceCat filter.Category) {
 		norm := filter.Normalize(raw)
 		if !filter.IsEndpoint(norm) {
@@ -368,6 +434,13 @@ func runOfflineFile(filePath, rawSrc, baseURL string, appOrigin *url.URL, maxByt
 			RawPath:  norm,
 			Source:   src.String(),
 			Category: cat,
+			Depth:    0,
+			InScope:  inScope,
+		})
+		rootNode.Entries = append(rootNode.Entries, tree.Entry{
+			RawPath:  norm,
+			BoundURL: full,
+			Category: cat,
 			InScope:  inScope,
 		})
 	}
@@ -380,7 +453,78 @@ func runOfflineFile(filePath, rawSrc, baseURL string, appOrigin *url.URL, maxByt
 	}
 
 	return crawler.RunResult{
-		RawPaths: paths,
-		Findings: findings,
+		RawPaths:     paths,
+		Findings:     findings,
+		TreeRoots:    []*tree.Node{rootNode},
+		DepthReached: 0,
+		TotalCrawled: 1,
 	}, nil
+}
+
+func buildTreeFilter(cats map[filter.Category]bool, matchCodes map[int]bool, onlyInScope bool) func(tree.Entry) bool {
+	if len(cats) == 0 && len(matchCodes) == 0 && !onlyInScope {
+		return nil
+	}
+	return func(e tree.Entry) bool {
+		if onlyInScope && !e.InScope {
+			return false
+		}
+		if len(cats) > 0 && !cats[e.Category] {
+			return false
+		}
+		if len(matchCodes) > 0 && !matchCodes[e.Status] {
+			return false
+		}
+		return true
+	}
+}
+
+func describeInput(one, list string, targets []string) (desc, label string) {
+	switch {
+	case strings.TrimSpace(one) != "" && list == "":
+		desc = "-u " + strings.TrimSpace(one)
+		if u, err := url.Parse(strings.TrimSpace(one)); err == nil && u.Hostname() != "" {
+			label = u.Hostname()
+		}
+	case list == "-":
+		desc = fmt.Sprintf("-l - (stdin, %d targets)", len(targets))
+		label = hostFromFirst(targets, "stdin")
+	case list != "":
+		desc = fmt.Sprintf("-l %s (%d targets)", list, len(targets))
+		base := filepath.Base(list)
+		label = strings.TrimSuffix(base, filepath.Ext(base))
+	default:
+		desc = fmt.Sprintf("stdin (%d targets)", len(targets))
+		label = hostFromFirst(targets, "stdin")
+	}
+	return desc, label
+}
+
+func hostFromFirst(targets []string, fallback string) string {
+	for _, t := range targets {
+		if u, err := url.Parse(strings.TrimSpace(t)); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	return fallback
+}
+
+func emitTree(rep tree.Report, treePath, outFile, label string, noTree, printTree, silent bool, entryFilter func(tree.Entry) bool) {
+	if printTree {
+		fmt.Fprint(os.Stdout, "\n"+tree.Render(rep, entryFilter))
+	}
+	if noTree {
+		return
+	}
+	dest := strings.TrimSpace(treePath)
+	if dest == "" {
+		dest = tree.DefaultFilename(outFile, label, rep.GeneratedAt)
+	}
+	if err := tree.WriteFile(dest, rep, entryFilter); err != nil {
+		fmt.Fprintf(os.Stderr, "[!] failed to write tree log %s: %v\n", dest, err)
+		return
+	}
+	if !silent {
+		fmt.Fprintf(os.Stderr, "\n[+] Tree log saved: %s\n", dest)
+	}
 }

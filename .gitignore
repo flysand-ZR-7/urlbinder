@@ -9,3 +9,4 @@ urlbinder.exe
 coverage.out
 bound.txt
 *.jsonl
+*.tree.log
