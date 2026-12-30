@@ -4,7 +4,9 @@
 package crawler
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -40,19 +42,26 @@ type Config struct {
 	SourceMaps   bool
 	Robots       bool
 	Probe        bool
+	NoDedup      bool // disable SHA-256 duplicate response body deduplication (dedup is ON by default)
+	NoRedirects  bool // skip 3xx redirects without following them
 	Silent       bool
 	Verbose      bool
 	ErrWriter    io.Writer
 }
 
-// RunResult holds all deduplicated raw paths, bound findings, and the
-// hierarchical discovery tree from a run.
+// RunResult holds all deduplicated raw paths, bound findings, skip counters,
+// and the hierarchical discovery tree from a run.
 type RunResult struct {
-	RawPaths     []string
-	Findings     []output.Finding
-	TreeRoots    []*tree.Node
-	DepthReached int
-	TotalCrawled int
+	RawPaths         []string
+	Findings         []output.Finding
+	TreeRoots        []*tree.Node
+	DepthReached     int
+	TotalCrawled     int
+	SkippedDuplicate int
+	SkippedEmpty     int
+	SkippedMedia     int
+	SkippedRedirect  int
+	SkippedNon200    int
 }
 
 type crawlItem struct {
@@ -98,10 +107,17 @@ func New(cfg Config) (*Crawler, error) {
 		tr.Proxy = http.ProxyURL(pu)
 	}
 
+	checkRedirect := cfg.Policy.CheckRedirect
+	if cfg.NoRedirects {
+		checkRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+
 	client := &http.Client{
 		Timeout:       cfg.Timeout,
 		Transport:     tr,
-		CheckRedirect: cfg.Policy.CheckRedirect,
+		CheckRedirect: checkRedirect,
 	}
 
 	c := &Crawler{
@@ -169,7 +185,15 @@ type fetchResponse struct {
 	finalURL    *url.URL
 	headers     http.Header
 	truncated   bool
+	statusCode  int
+	skipReason  string // non-empty when skipped (media, redirect, non-200)
 }
+
+var (
+	errSkippedRedirect = errors.New("skipped redirect")
+	errSkippedNon200   = errors.New("skipped non-200")
+	errSkippedMedia    = errors.New("skipped binary media")
+)
 
 func (c *Crawler) fetch(ctx context.Context, rawURL string) (*fetchResponse, error) {
 	if err := c.waitRate(ctx); err != nil {
@@ -187,7 +211,16 @@ func (c *Crawler) fetch(ctx context.Context, rawURL string) (*fetchResponse, err
 	}
 	defer res.Body.Close()
 
-	if res.StatusCode >= 400 {
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		return &fetchResponse{
+			statusCode: res.StatusCode,
+			finalURL:   res.Request.URL,
+			skipReason: fmt.Sprintf("HTTP %d redirect", res.StatusCode),
+		}, errSkippedRedirect
+	}
+
+	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		switch res.StatusCode {
 		case http.StatusForbidden:
@@ -195,8 +228,23 @@ func (c *Crawler) fetch(ctx context.Context, rawURL string) (*fetchResponse, err
 		case http.StatusUnauthorized:
 			return nil, fmt.Errorf("HTTP 401 (authentication required — pass -H \"Authorization: ...\" or -H \"Cookie: ...\")")
 		default:
-			return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+			return &fetchResponse{
+				statusCode: res.StatusCode,
+				finalURL:   res.Request.URL,
+				skipReason: fmt.Sprintf("HTTP %d", res.StatusCode),
+			}, errSkippedNon200
 		}
+	}
+
+	ct := res.Header.Get("Content-Type")
+	if isBinaryMediaContentType(ct) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		return &fetchResponse{
+			statusCode:  res.StatusCode,
+			contentType: ct,
+			finalURL:    res.Request.URL,
+			skipReason:  "binary media (" + ct + ")",
+		}, errSkippedMedia
 	}
 
 	limited := io.LimitReader(res.Body, c.cfg.MaxBodyBytes+1)
@@ -212,11 +260,34 @@ func (c *Crawler) fetch(ctx context.Context, rawURL string) (*fetchResponse, err
 
 	return &fetchResponse{
 		body:        body,
-		contentType: res.Header.Get("Content-Type"),
+		contentType: ct,
 		finalURL:    res.Request.URL,
 		headers:     res.Header.Clone(),
 		truncated:   truncated,
+		statusCode:  res.StatusCode,
 	}, nil
+}
+
+func isBinaryMediaContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	if ct == "" {
+		return false
+	}
+	if strings.HasPrefix(ct, "image/") && !strings.Contains(ct, "svg") {
+		return true
+	}
+	if strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "font/") {
+		return true
+	}
+	switch ct {
+	case "application/wasm", "application/zip", "application/gzip", "application/pdf",
+		"application/x-font-woff", "application/font-woff", "application/font-woff2":
+		return true
+	}
+	return false
 }
 
 // Run fetches all seed targets, recursively follows in-scope JS (up to Depth),
@@ -227,22 +298,30 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		mu              sync.Mutex
 		paths           []string
 		findings        []output.Finding
-		seenPath        = make(map[string]bool)
-		seenFull        = make(map[string]bool)
-		seenCrawl       = make(map[string]bool)
-		seenSourceMap   = make(map[string]bool)
-		seenSitemap     = make(map[string]bool)
-		sitemapCount    = 0
-		queue           []crawlItem
-		extraQueue      []crawlItem
-		treeRoots       []*tree.Node
-		robotsByOrigin  = make(map[string]*tree.Node)
-		originsForRobot = make(map[string]bool)
-		warnedCDN       = make(map[string]bool)
-		skippedTempl    = 0
-		skippedOOS      = 0
-		depthReached    = 0
-		totalCrawled    = 0
+		seenPath         = make(map[string]bool)
+		seenFull         = make(map[string]bool)
+		seenCrawl        = make(map[string]bool)
+		seenBodyHash     = make(map[[32]byte]string)
+		seenFinalURL     = make(map[string]string)
+		seenSourceMap    = make(map[string]bool)
+		seenSitemap      = make(map[string]bool)
+		sitemapCount     = 0
+		queue            []crawlItem
+		extraQueue       []crawlItem
+		treeRoots        []*tree.Node
+		robotsByOrigin   = make(map[string]*tree.Node)
+		originsForRobot  = make(map[string]bool)
+		warnedCDN        = make(map[string]bool)
+		skippedTempl     = 0
+		skippedOOS       = 0
+		skippedDuplicate = 0
+		skippedEmpty     = 0
+		skippedMedia     = 0
+		skippedRedirect  = 0
+		skippedNon200    = 0
+		depthReached     = 0
+		totalCrawled     = 0
+		singleSeedRun    = len(seeds) == 1 && c.cfg.Depth == 0
 	)
 
 	for _, raw := range seeds {
@@ -375,6 +454,38 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 
 				resp, err := c.fetch(ctx, item.url)
 				if err != nil {
+					switch {
+					case errors.Is(err, errSkippedRedirect):
+						mu.Lock()
+						totalCrawled++
+						skippedRedirect++
+						item.node.Skipped = resp.skipReason
+						mu.Unlock()
+						if c.cfg.Verbose || singleSeedRun {
+							c.logErr("[*] %s: skipped (%s)\n", item.url, resp.skipReason)
+						}
+						return
+					case errors.Is(err, errSkippedNon200):
+						mu.Lock()
+						totalCrawled++
+						skippedNon200++
+						item.node.Skipped = resp.skipReason
+						mu.Unlock()
+						if c.cfg.Verbose || singleSeedRun {
+							c.logErr("[!] %s: %s\n", item.url, resp.skipReason)
+						}
+						return
+					case errors.Is(err, errSkippedMedia):
+						mu.Lock()
+						totalCrawled++
+						skippedMedia++
+						item.node.Skipped = resp.skipReason
+						mu.Unlock()
+						if c.cfg.Verbose {
+							c.logErr("[*] %s: skipped (%s)\n", item.url, resp.skipReason)
+						}
+						return
+					}
 					if !errors.Is(err, context.Canceled) {
 						c.logErr("[!] %s: %v\n", item.url, err)
 					}
@@ -386,6 +497,53 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 				}
 				if resp.truncated && c.cfg.Verbose {
 					c.logErr("[*] %s: response truncated at %d bytes\n", item.url, c.cfg.MaxBodyBytes)
+				}
+
+				// Skip empty responses and duplicate responses (by final redirected URL
+				// or SHA-256 body hash) BEFORE running the JS/HTML extractor & binder!
+				trimmedBody := bytes.TrimSpace(resp.body)
+				if len(trimmedBody) == 0 {
+					mu.Lock()
+					totalCrawled++
+					skippedEmpty++
+					item.node.Skipped = "empty response"
+					mu.Unlock()
+					if c.cfg.Verbose {
+						c.logErr("[*] %s: skipped empty response\n", item.url)
+					}
+					return
+				}
+
+				if !c.cfg.NoDedup {
+					cleanFinal := binder.StripFragment(resp.finalURL.String())
+					bodyHash := sha256.Sum256(trimmedBody)
+
+					mu.Lock()
+					if prevURL, ok := seenBodyHash[bodyHash]; ok {
+						totalCrawled++
+						skippedDuplicate++
+						item.node.Skipped = "duplicate response of " + prevURL
+						mu.Unlock()
+						if c.cfg.Verbose {
+							c.logErr("[*] %s: skipped duplicate response (same body as %s)\n", item.url, prevURL)
+						}
+						return
+					}
+					if cleanFinal != item.url {
+						if prevURL, ok := seenFinalURL[cleanFinal]; ok {
+							totalCrawled++
+							skippedDuplicate++
+							item.node.Skipped = "duplicate redirect target " + cleanFinal + " (same as " + prevURL + ")"
+							mu.Unlock()
+							if c.cfg.Verbose {
+								c.logErr("[*] %s: skipped duplicate redirect target %s\n", item.url, cleanFinal)
+							}
+							return
+						}
+					}
+					seenBodyHash[bodyHash] = item.url
+					seenFinalURL[cleanFinal] = item.url
+					mu.Unlock()
 				}
 
 				ext := extractor.Extract(resp.body, resp.contentType, resp.finalURL)
@@ -576,12 +734,38 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		}
 	}
 
+	// Emit concise skip summary when noise/duplicate responses were filtered.
+	if skippedDuplicate > 0 || skippedNon200 > 0 || skippedRedirect > 0 || skippedMedia > 0 || skippedEmpty > 0 {
+		var parts []string
+		if skippedDuplicate > 0 {
+			parts = append(parts, fmt.Sprintf("%d duplicate responses", skippedDuplicate))
+		}
+		if skippedNon200 > 0 {
+			parts = append(parts, fmt.Sprintf("%d non-200 (404/405/etc.)", skippedNon200))
+		}
+		if skippedRedirect > 0 {
+			parts = append(parts, fmt.Sprintf("%d redirects", skippedRedirect))
+		}
+		if skippedMedia > 0 {
+			parts = append(parts, fmt.Sprintf("%d binary media", skippedMedia))
+		}
+		if skippedEmpty > 0 {
+			parts = append(parts, fmt.Sprintf("%d empty", skippedEmpty))
+		}
+		c.logErr("[*] skipped %s (use -v for per-URL details)\n", strings.Join(parts, ", "))
+	}
+
 	return RunResult{
-		RawPaths:     paths,
-		Findings:     findings,
-		TreeRoots:    treeRoots,
-		DepthReached: depthReached,
-		TotalCrawled: totalCrawled,
+		RawPaths:         paths,
+		Findings:         findings,
+		TreeRoots:        treeRoots,
+		DepthReached:     depthReached,
+		TotalCrawled:     totalCrawled,
+		SkippedDuplicate: skippedDuplicate,
+		SkippedEmpty:     skippedEmpty,
+		SkippedMedia:     skippedMedia,
+		SkippedRedirect:  skippedRedirect,
+		SkippedNon200:    skippedNon200,
 	}
 }
 

@@ -45,22 +45,24 @@ type Node struct {
 	Depth     int
 	DocBase   string
 	Error     string
+	Skipped   string
 	Entries   []Entry
 	Children  []*Node
 }
 
 // Report contains run-level metadata plus all root discovery trees.
 type Report struct {
-	Version      string
-	GeneratedAt  time.Time
-	InputDesc    string
-	ScopeHosts   []string
-	Origin       string
-	MaxDepth     int
-	DepthReached int
-	TotalBound   int
-	TotalCrawled int
-	Roots        []*Node
+	Version          string
+	GeneratedAt      time.Time
+	InputDesc        string
+	ScopeHosts       []string
+	Origin           string
+	MaxDepth         int
+	DepthReached     int
+	TotalBound       int
+	TotalCrawled     int
+	SkippedDuplicate int
+	Roots            []*Node
 }
 
 // Render formats a Report into a deterministic, human-readable box-drawing tree.
@@ -88,7 +90,11 @@ func Render(r Report, entryFilter func(Entry) bool) string {
 		sb.WriteString(fmt.Sprintf("Origin    : %s\n", r.Origin))
 	}
 	sb.WriteString(fmt.Sprintf("Depth     : max=%d | reached=%d\n", r.MaxDepth, r.DepthReached))
-	sb.WriteString(fmt.Sprintf("Summary   : %d bound URLs | %d nodes scanned\n", r.TotalBound, r.TotalCrawled))
+	if r.SkippedDuplicate > 0 {
+		sb.WriteString(fmt.Sprintf("Summary   : %d bound URLs | %d nodes scanned | %d duplicate responses skipped\n", r.TotalBound, r.TotalCrawled, r.SkippedDuplicate))
+	} else {
+		sb.WriteString(fmt.Sprintf("Summary   : %d bound URLs | %d nodes scanned\n", r.TotalBound, r.TotalCrawled))
+	}
 	sb.WriteString(strings.Repeat("=", 76) + "\n")
 
 	if len(r.Roots) == 0 {
@@ -157,7 +163,7 @@ func renderChildrenAndEntries(sb *strings.Builder, n *Node, prefix string, crawl
 
 	totalItems := len(children) + len(leaves)
 	if totalItems == 0 {
-		if n.Error == "" {
+		if n.Error == "" && n.Skipped == "" {
 			sb.WriteString(prefix + "└── (no endpoints collected)\n")
 		}
 		return
@@ -223,6 +229,8 @@ func formatNodeHeader(n *Node, isRoot bool) string {
 	}
 	if n.Error != "" {
 		b.WriteString(fmt.Sprintf(" [ERROR: %s]", n.Error))
+	} else if n.Skipped != "" {
+		b.WriteString(fmt.Sprintf(" [SKIPPED: %s]", n.Skipped))
 	} else {
 		b.WriteString(fmt.Sprintf(" (%d paths)", len(n.Entries)))
 	}

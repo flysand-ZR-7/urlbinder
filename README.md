@@ -18,6 +18,10 @@
 - **Strict Scope & Credential Safety:**
   - **Blocks out-of-scope redirects by default** (zero packets leave scope unless `-follow-oos` is explicitly passed).
   - **Host-bound custom headers:** Automatically binds `-H` headers to single-host targets, supports per-host syntax (`-H "api.target.tld|Authorization: Bearer ..."` and `-header-host`), strips unauthorized headers on cross-host redirects, and refuses to leak sensitive auth headers (`Cookie`, `Authorization`, `X-Api-Key`, etc.) across multiple distinct hosts.
+- **Duplicate & Noise Elimination (Fast on Large Lists):**
+  - **Automatic SHA-256 response body deduplication** (ON by default; disable with `-no-dedup`): if 100 URLs return the same SPA fallback `index.html`, soft-404 page, or identical JS bundle, `urlbinder` lexes/extracts it **once** and marks duplicates as `[SKIPPED: duplicate response of ...]` in the tree log instead of re-parsing every copy.
+  - **Redirect-target deduplication:** multiple URLs redirecting to the same page (e.g. `/login` with rotating CSRF tokens) are extracted once.
+  - **Strict HTTP 200 body scanning & binary media skip:** skips `404`/`405`/non-200 error pages, empty bodies, and binary media (`image/*` except SVG, `video/*`, `audio/*`, `font/*`, `pdf`/`zip`/`wasm`) before parsing, with `-no-redirects` available to skip `3xx` redirects completely.
 - **Deep Coverage:** Recursive in-scope JS crawling (`-d`), source map discovery & parsing (`-sourcemaps`, including inline `data:` base64 maps, `//# sourceMappingURL`, `SourceMap`/`X-SourceMap` headers, and `sourcesContent`), `robots.txt` + `sitemap.xml` harvesting (`-robots`), and `stdin` pipeline support.
 - **Pipeline-Ready Output & Discovery Tree Logs:** Deterministically sorted output in plain text, `-silent` mode (for piping into `httpx`/`nuclei`), or `-jsonl` (with `source`, `raw_path`, `category`, `depth`, `in_scope`, and optional `-probe` HTTP status/length/content-type). Every run automatically writes a box-drawing `.tree.log` file showing exact provenance (which URL or local file collected each raw path -> bound URL) and crawl depth!
 
@@ -124,6 +128,8 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 | `--inscope` | `""` | Strict hostname keyword scope filter: only scan/fetch/crawl/probe/redirect hosts containing at least one comma-separated word (e.g. `--inscope groww` or `--inscope groww,assets`; repeatable) |
 | `-subs` | `false` | Include subdomains of target hosts in scope |
 | `-follow-oos` | `false` | Allow out-of-scope redirects (unauthorized headers still stripped) |
+| `-no-redirects` | `false` | Skip HTTP `3xx` redirects without following them (strict HTTP 200 only) |
+| `-no-dedup` | `false` | Disable automatic SHA-256 duplicate response body & redirect-target deduplication |
 | `-sourcemaps` | `false` | Fetch and parse discovered in-scope `.map` source maps |
 | `-robots` | `false` | Fetch `robots.txt` and `sitemap.xml` for in-scope origins |
 | `-probe` | `false` | Probe discovered in-scope URLs for HTTP status, length, and content type (skips templated `{slug}`/`[id]`/`:param` routes) |

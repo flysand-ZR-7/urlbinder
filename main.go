@@ -26,7 +26,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.4.0"
+var Version = "2.5.0"
 
 type multiFlag []string
 
@@ -61,6 +61,8 @@ func main() {
 		insecure           = flag.Bool("k", false, "skip TLS certificate verification")
 		allowSubs          = flag.Bool("subs", false, "include subdomains of target hosts in scope")
 		allowOOSRedirects  = flag.Bool("follow-oos", false, "allow redirects to out-of-scope hosts (headers still stripped)")
+		noRedirects        = flag.Bool("no-redirects", false, "skip HTTP 3xx redirects instead of following them (HTTP 200 only)")
+		noDedup            = flag.Bool("no-dedup", false, "disable SHA-256 duplicate response body deduplication (dedup is ON by default)")
 		extraScope         = flag.String("scope", "", "additional in-scope hosts (comma-separated)")
 		headerHosts        = flag.String("header-host", "", "bind plain -H headers to these comma-separated hosts")
 		allowGlobalHeaders = flag.Bool("allow-global-headers", false, "allow sending sensitive -H headers to multiple hosts")
@@ -237,6 +239,8 @@ func main() {
 		SourceMaps:   *sourceMaps,
 		Robots:       *robots,
 		Probe:        *probe,
+		NoDedup:      *noDedup,
+		NoRedirects:  *noRedirects,
 		Silent:       *silent,
 		Verbose:      *verbose,
 		ErrWriter:    os.Stderr,
@@ -272,16 +276,17 @@ func main() {
 	}
 	inputDesc, label := describeInput(*one, *list, targets)
 	rep := tree.Report{
-		Version:      Version,
-		GeneratedAt:  time.Now(),
-		InputDesc:    inputDesc,
-		ScopeHosts:   pol.ScopeHosts(),
-		Origin:       originStr,
-		MaxDepth:     *depth,
-		DepthReached: res.DepthReached,
-		TotalBound:   len(res.Findings),
-		TotalCrawled: res.TotalCrawled,
-		Roots:        res.TreeRoots,
+		Version:          Version,
+		GeneratedAt:      time.Now(),
+		InputDesc:        inputDesc,
+		ScopeHosts:       pol.ScopeHosts(),
+		Origin:           originStr,
+		MaxDepth:         *depth,
+		DepthReached:     res.DepthReached,
+		TotalBound:       len(res.Findings),
+		TotalCrawled:     res.TotalCrawled,
+		SkippedDuplicate: res.SkippedDuplicate,
+		Roots:            res.TreeRoots,
 	}
 	emitTree(rep, *treeFile, *outFile, label, *noTree, *printTree, *silent, entryFilter)
 }
