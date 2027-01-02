@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,147 +27,277 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.5.0"
+var Version = "2.6.0"
 
 type multiFlag []string
 
 func (m *multiFlag) String() string     { return strings.Join(*m, "; ") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
-func main() {
-	var (
-		one                = flag.String("u", "", "single target URL (JS or HTML)")
-		list               = flag.String("l", "", "file with one URL per line (use '-' for stdin)")
-		localFile          = flag.String("f", "", "parse a local JS/HTML/.map/robots/sitemap file offline (use '-' for stdin)")
-		srcURL             = flag.String("src", "", "original source URL for binding paths extracted from -f")
-		outFile            = flag.String("o", "", "save output to file")
-		treeFile           = flag.String("tree", "", "custom path for discovery tree log file (auto-created on every run by default)")
-		noTree             = flag.Bool("no-tree", false, "disable automatic discovery tree log file creation")
-		printTree          = flag.Bool("print-tree", false, "print the discovery tree to stdout")
-		depth              = flag.Int("d", 0, "follow discovered in-scope JS N levels deep")
-		threads            = flag.Int("c", 5, "concurrent requests")
-		rate               = flag.Int("rl", 10, "max requests per second (0 = unlimited)")
-		timeout            = flag.Duration("timeout", 20*time.Second, "per-request HTTP timeout")
-		maxSizeMB          = flag.Int64("max-size", 30, "max response body size in MiB")
-		base               = flag.String("base", "", "base URL for relative API paths like api/v1/x")
-		originFlag         = flag.String("origin", "", "app origin URL for binding root-relative API/app routes when scanning CDN JS (e.g. https://target.tld)")
-		proxyURL           = flag.String("proxy", "", "HTTP/SOCKS proxy URL (e.g. http://127.0.0.1:8080)")
-		userAgent          = flag.String("ua", scope.DefaultUserAgent, "custom User-Agent header")
-		silent             = flag.Bool("silent", false, "print only bound URLs (clean for piping)")
-		jsonl              = flag.Bool("jsonl", false, "output JSON Lines with source, category, and metadata")
-		tags               = flag.Bool("tags", false, "display category tags next to bound URLs")
-		catFilter          = flag.String("cat", "", "filter output by comma-separated categories (api,js,sourcemap,config,asset,document,url,other)")
-		matchCodesFlag     = flag.String("mc", "", "filter probed output to comma-separated HTTP status codes (e.g. 200,201,301,302,401,403)")
-		onlyInScope        = flag.Bool("in-scope", false, "emit only in-scope bound URLs")
-		insecure           = flag.Bool("k", false, "skip TLS certificate verification")
-		allowSubs          = flag.Bool("subs", false, "include subdomains of target hosts in scope")
-		allowOOSRedirects  = flag.Bool("follow-oos", false, "allow redirects to out-of-scope hosts (headers still stripped)")
-		noRedirects        = flag.Bool("no-redirects", false, "skip HTTP 3xx redirects instead of following them (HTTP 200 only)")
-		noDedup            = flag.Bool("no-dedup", false, "disable SHA-256 duplicate response body deduplication (dedup is ON by default)")
-		extraScope         = flag.String("scope", "", "additional in-scope hosts (comma-separated)")
-		headerHosts        = flag.String("header-host", "", "bind plain -H headers to these comma-separated hosts")
-		allowGlobalHeaders = flag.Bool("allow-global-headers", false, "allow sending sensitive -H headers to multiple hosts")
-		sourceMaps         = flag.Bool("sourcemaps", false, "fetch and parse discovered in-scope .map source maps")
-		robots             = flag.Bool("robots", false, "fetch robots.txt and sitemap.xml for in-scope origins")
-		probe              = flag.Bool("probe", false, "probe discovered in-scope URLs for live HTTP status codes")
-		verbose            = flag.Bool("v", false, "verbose diagnostics on stderr")
-		showVersion        = flag.Bool("version", false, "print version and exit")
-		hdrs               multiFlag
-		inscopeFlags       multiFlag
-	)
-	flag.Var(&hdrs, "H", "custom header 'Name: value' or host-bound 'host.tld|Name: value' (repeatable)")
-	flag.Var(&inscopeFlags, "inscope", "only scan/fetch/crawl/probe hosts containing these comma-separated words (e.g. --inscope groww,assets; repeatable)")
+type cliValidationError struct{ msg string }
 
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "urlbinder v%s — extract JS/HTML endpoints & bind to canonical URLs\n\n", Version)
-		fmt.Fprintf(os.Stderr, "Usage:\n")
-		fmt.Fprintf(os.Stderr, "  urlbinder -u https://target.tld/app/assets/index.js\n")
-		fmt.Fprintf(os.Stderr, "  urlbinder -f index.js -src https://target.tld/app/assets/index.js -o bound.txt\n")
-		fmt.Fprintf(os.Stderr, "  urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt\n")
-		fmt.Fprintf(os.Stderr, "  cat urls.txt | urlbinder -silent | httpx -sc -cl\n\n")
-		fmt.Fprintf(os.Stderr, "Flags:\n")
-		flag.PrintDefaults()
+func (e cliValidationError) Error() string { return e.msg }
+
+type cliFlags struct {
+	one                string
+	list               string
+	localFile          string
+	srcURL             string
+	outFile            string
+	treeFile           string
+	noTree             bool
+	printTree          bool
+	depth              int
+	threads            int
+	rate               int
+	timeout            time.Duration
+	maxSizeMB          int64
+	base               string
+	originFlag         string
+	proxyURL           string
+	userAgent          string
+	silent             bool
+	jsonl              bool
+	tags               bool
+	catFilter          string
+	matchCodesFlag     string
+	onlyInScope        bool
+	insecure           bool
+	allowSubs          bool
+	allowOOSRedirects  bool
+	noRedirects        bool
+	noDedup            bool
+	extraScope         string
+	headerHosts        string
+	allowGlobalHeaders bool
+	sourceMaps         bool
+	robots             bool
+	probe              bool
+	verbose            bool
+	showVersion        bool
+	hdrs               multiFlag
+	inscopeFlags       multiFlag
+}
+
+func newCLIFlagSet(cfg *cliFlags, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet("urlbinder", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	fs.StringVar(&cfg.one, "u", "", "single target URL or host (e.g. https://target.tld/app.js or target.tld)")
+	fs.StringVar(&cfg.list, "l", "", "file with one URL or hostname per line (use '-' for stdin)")
+	fs.StringVar(&cfg.localFile, "f", "", "parse a local JS/HTML/.map/robots/sitemap file offline (use '-' for stdin)")
+	fs.StringVar(&cfg.srcURL, "src", "", "original source URL for binding paths extracted from -f")
+	fs.StringVar(&cfg.outFile, "o", "", "save output to file")
+	fs.StringVar(&cfg.treeFile, "tree", "", "custom path for discovery tree log file (auto-created by default; bare -tree keeps auto filename)")
+	fs.BoolVar(&cfg.noTree, "no-tree", false, "disable automatic discovery tree log file creation")
+	fs.BoolVar(&cfg.printTree, "print-tree", false, "print the discovery tree to stdout")
+	fs.IntVar(&cfg.depth, "d", 0, "follow discovered in-scope JS N levels deep")
+	fs.IntVar(&cfg.threads, "c", 5, "concurrent requests")
+	fs.IntVar(&cfg.rate, "rl", 10, "max requests per second (0 = unlimited)")
+	fs.DurationVar(&cfg.timeout, "timeout", 20*time.Second, "per-request HTTP timeout")
+	fs.Int64Var(&cfg.maxSizeMB, "max-size", 30, "max response body size in MiB")
+	fs.StringVar(&cfg.base, "base", "", "base URL for relative API paths like api/v1/x")
+	fs.StringVar(&cfg.originFlag, "origin", "", "app origin URL for binding root-relative API/app routes when scanning CDN JS (e.g. https://target.tld)")
+	fs.StringVar(&cfg.proxyURL, "proxy", "", "HTTP/SOCKS proxy URL (e.g. http://127.0.0.1:8080)")
+	fs.StringVar(&cfg.userAgent, "ua", scope.DefaultUserAgent, "custom User-Agent header")
+	fs.BoolVar(&cfg.silent, "silent", false, "print only bound URLs (clean for piping)")
+	fs.BoolVar(&cfg.jsonl, "jsonl", false, "output JSON Lines with source, category, and metadata")
+	fs.BoolVar(&cfg.tags, "tags", false, "display category tags next to bound URLs")
+	fs.StringVar(&cfg.catFilter, "cat", "", "filter output by comma-separated categories (api,js,sourcemap,config,asset,document,url,other)")
+	fs.StringVar(&cfg.matchCodesFlag, "mc", "", "filter probed output to comma-separated HTTP status codes (e.g. 200,201,301,302,401,403)")
+	fs.BoolVar(&cfg.onlyInScope, "in-scope", false, "emit only in-scope bound URLs")
+	fs.BoolVar(&cfg.insecure, "k", false, "skip TLS certificate verification")
+	fs.BoolVar(&cfg.allowSubs, "subs", false, "include subdomains of target hosts in scope")
+	fs.BoolVar(&cfg.allowOOSRedirects, "follow-oos", false, "allow redirects to out-of-scope hosts (headers still stripped)")
+	fs.BoolVar(&cfg.noRedirects, "no-redirects", false, "skip HTTP 3xx redirects instead of following them (HTTP 200 only)")
+	fs.BoolVar(&cfg.noDedup, "no-dedup", false, "disable SHA-256 duplicate response body deduplication (dedup is ON by default)")
+	fs.StringVar(&cfg.extraScope, "scope", "", "additional in-scope hosts (comma-separated)")
+	fs.StringVar(&cfg.headerHosts, "header-host", "", "bind plain -H headers to these comma-separated hosts")
+	fs.BoolVar(&cfg.allowGlobalHeaders, "allow-global-headers", false, "allow sending sensitive -H headers to multiple hosts")
+	fs.BoolVar(&cfg.sourceMaps, "sourcemaps", false, "fetch and parse discovered in-scope .map source maps")
+	fs.BoolVar(&cfg.robots, "robots", false, "fetch robots.txt and sitemap.xml for in-scope origins")
+	fs.BoolVar(&cfg.probe, "probe", false, "probe discovered in-scope URLs for live HTTP status codes")
+	fs.BoolVar(&cfg.verbose, "v", false, "verbose diagnostics on stderr")
+	fs.BoolVar(&cfg.showVersion, "version", false, "print version and exit")
+	fs.Var(&cfg.hdrs, "H", "custom header 'Name: value' or host-bound 'host.tld|Name: value' (repeatable)")
+	fs.Var(&cfg.inscopeFlags, "inscope", "only scan/fetch/crawl/probe hosts containing these comma-separated words (e.g. --inscope groww,assets; repeatable)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "urlbinder v%s — extract JS/HTML endpoints & bind to canonical URLs\n\n", Version)
+		fmt.Fprintf(stderr, "Usage:\n")
+		fmt.Fprintf(stderr, "  urlbinder -u https://target.tld/app/assets/index.js\n")
+		fmt.Fprintf(stderr, "  urlbinder -f index.js -src https://target.tld/app/assets/index.js -o bound.txt\n")
+		fmt.Fprintf(stderr, "  urlbinder -l sub.txt -d 2 -sourcemaps -robots -o bound.txt\n")
+		fmt.Fprintf(stderr, "  cat urls.txt | urlbinder -silent | httpx -sc -cl\n\n")
+		fmt.Fprintf(stderr, "Flags:\n")
+		fs.PrintDefaults()
 	}
 
-	flag.Parse()
+	return fs
+}
 
-	if *showVersion {
+// preprocessArgs rewrites bare "-tree" (when followed by another flag or at the
+// end of argv) into "-no-tree=false" so "-tree -o out.txt" keeps automatic tree
+// logging enabled instead of swallowing "-o" as the tree filename.
+func preprocessArgs(fs *flag.FlagSet, args []string) []string {
+	isValueFlag := make(map[string]bool)
+	fs.VisitAll(func(fl *flag.Flag) {
+		if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			return
+		}
+		isValueFlag[fl.Name] = true
+	})
+
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			trimmed := strings.TrimPrefix(arg, "--")
+			if trimmed == arg {
+				trimmed = strings.TrimPrefix(arg, "-")
+			}
+			if !strings.Contains(trimmed, "=") {
+				if trimmed == "tree" {
+					if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+						out = append(out, "-no-tree=false")
+						continue
+					}
+					out = append(out, arg, args[i+1])
+					i++
+					continue
+				}
+				if isValueFlag[trimmed] && i+1 < len(args) {
+					out = append(out, arg, args[i+1])
+					i++
+					continue
+				}
+			}
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
+func parseCLI(args []string, stderr io.Writer) (*cliFlags, *flag.FlagSet, error) {
+	cfg := &cliFlags{}
+	fs := newCLIFlagSet(cfg, stderr)
+	cleaned := preprocessArgs(fs, args)
+	if err := fs.Parse(cleaned); err != nil {
+		return nil, fs, err
+	}
+	if cfg.outFile != "" && cfg.outFile != "-" && strings.HasPrefix(cfg.outFile, "-") {
+		return nil, fs, cliValidationError{fmt.Sprintf("invalid -o filename %q: looks like a flag (did you forget the output filename?)", cfg.outFile)}
+	}
+	if cfg.treeFile != "" && strings.HasPrefix(cfg.treeFile, "-") {
+		return nil, fs, cliValidationError{fmt.Sprintf("invalid -tree filename %q: looks like a flag (use -tree alone for auto filename or -tree <file>)", cfg.treeFile)}
+	}
+	if fs.NArg() > 0 {
+		return nil, fs, cliValidationError{fmt.Sprintf("unexpected positional argument(s): %s (use -u <url> or -l <file>; note: -tree auto-creates a .tree.log file without needing an argument)", strings.Join(fs.Args(), " "))}
+	}
+	return cfg, fs, nil
+}
+
+func main() {
+	cfg, fs, err := parseCLI(os.Args[1:], os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		var ve cliValidationError
+		if errors.As(err, &ve) {
+			fmt.Fprintf(os.Stderr, "[!] %v\n", ve)
+			os.Exit(1)
+		}
+		os.Exit(2)
+	}
+
+	if cfg.showVersion {
 		fmt.Printf("urlbinder v%s\n", Version)
 		return
 	}
 
-	cats, err := output.ParseCategories(*catFilter)
+	cats, err := output.ParseCategories(cfg.catFilter)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
 	}
-	matchCodes, err := output.ParseStatusCodes(*matchCodesFlag)
+	matchCodes, err := output.ParseStatusCodes(cfg.matchCodesFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
 	}
-	if len(matchCodes) > 0 && !*probe {
-		*probe = true
+	if len(matchCodes) > 0 && !cfg.probe {
+		cfg.probe = true
 	}
 
 	var appOrigin *url.URL
-	if rawOrigin := strings.TrimSpace(*originFlag); rawOrigin != "" {
+	if rawOrigin := strings.TrimSpace(cfg.originFlag); rawOrigin != "" {
+		if norm, _, ok := scope.NormalizeTargetURL(rawOrigin); ok {
+			rawOrigin = norm
+		}
 		u, err := url.Parse(rawOrigin)
 		if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
-			fmt.Fprintf(os.Stderr, "[!] invalid -origin URL %q: expected http:// or https:// URL\n", rawOrigin)
+			fmt.Fprintf(os.Stderr, "[!] invalid -origin URL %q: expected http:// or https:// URL\n", cfg.originFlag)
 			os.Exit(1)
 		}
 		appOrigin = u
 	}
 
-	extraHosts := splitCSV(*extraScope)
+	extraHosts := splitCSV(cfg.extraScope)
 	if appOrigin != nil {
 		extraHosts = append(extraHosts, appOrigin.Host)
 	}
 	var scopeKeywords []string
-	for _, rawKW := range inscopeFlags {
+	for _, rawKW := range cfg.inscopeFlags {
 		scopeKeywords = append(scopeKeywords, splitCSV(rawKW)...)
 	}
 
-	maxBytes := *maxSizeMB << 20
+	maxBytes := cfg.maxSizeMB << 20
 	if maxBytes <= 0 {
 		maxBytes = 30 << 20
 	}
 
-	entryFilter := buildTreeFilter(cats, matchCodes, *onlyInScope)
+	entryFilter := buildTreeFilter(cats, matchCodes, cfg.onlyInScope)
 
 	// Offline local file mode (-f <file> -src <url>): zero network requests.
-	if strings.TrimSpace(*localFile) != "" {
-		effectiveSrc := strings.TrimSpace(*srcURL)
+	if strings.TrimSpace(cfg.localFile) != "" {
+		effectiveSrc := strings.TrimSpace(cfg.srcURL)
 		if effectiveSrc == "" {
-			effectiveSrc = strings.TrimSpace(*one)
+			effectiveSrc = strings.TrimSpace(cfg.one)
 		}
 		if effectiveSrc == "" {
 			fmt.Fprintf(os.Stderr, "[!] -f requires -src <url> (or -u <url>) so extracted paths can be bound to the target origin\n")
 			os.Exit(1)
 		}
+		if norm, _, ok := scope.NormalizeTargetURL(effectiveSrc); ok {
+			effectiveSrc = norm
+		}
 		pol, err := scope.NewPolicy(scope.Config{
 			TargetURLs:      []string{effectiveSrc},
 			ExtraScopeHosts: extraHosts,
 			ScopeKeywords:   scopeKeywords,
-			AllowSubdomains: *allowSubs,
+			AllowSubdomains: cfg.allowSubs,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			os.Exit(1)
 		}
-		res, err := runOfflineFile(*localFile, effectiveSrc, *base, appOrigin, maxBytes, pol, os.Stdin)
+		res, err := runOfflineFile(cfg.localFile, effectiveSrc, cfg.base, appOrigin, maxBytes, pol, os.Stdin)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			os.Exit(1)
 		}
 		if err := output.Write(os.Stdout, res.RawPaths, res.Findings, output.Options{
-			Silent:      *silent,
-			JSONL:       *jsonl,
-			OutFile:     *outFile,
+			Silent:      cfg.silent,
+			JSONL:       cfg.jsonl,
+			OutFile:     cfg.outFile,
 			Categories:  cats,
-			OnlyInScope: *onlyInScope,
-			ShowTags:    *tags,
+			OnlyInScope: cfg.onlyInScope,
+			ShowTags:    cfg.tags,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			os.Exit(1)
@@ -175,8 +306,8 @@ func main() {
 		if appOrigin != nil {
 			originStr = appOrigin.String()
 		}
-		label := filepath.Base(*localFile)
-		if *localFile == "-" {
+		label := filepath.Base(cfg.localFile)
+		if cfg.localFile == "-" {
 			if u, err := url.Parse(effectiveSrc); err == nil && u.Hostname() != "" {
 				label = u.Hostname()
 			} else {
@@ -186,7 +317,7 @@ func main() {
 		rep := tree.Report{
 			Version:      Version,
 			GeneratedAt:  time.Now(),
-			InputDesc:    fmt.Sprintf("-f %s (src: %s)", *localFile, effectiveSrc),
+			InputDesc:    fmt.Sprintf("-f %s (src: %s)", cfg.localFile, effectiveSrc),
 			ScopeHosts:   pol.ScopeHosts(),
 			Origin:       originStr,
 			MaxDepth:     0,
@@ -195,17 +326,17 @@ func main() {
 			TotalCrawled: res.TotalCrawled,
 			Roots:        res.TreeRoots,
 		}
-		emitTree(rep, *treeFile, *outFile, label, *noTree, *printTree, *silent, entryFilter)
+		emitTree(rep, cfg.treeFile, cfg.outFile, label, cfg.noTree, cfg.printTree, cfg.silent, entryFilter)
 		return
 	}
 
-	targets, err := readTargets(*one, *list, os.Stdin)
+	targets, err := readTargets(cfg.one, cfg.list, os.Stdin)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
 	}
 	if len(targets) == 0 {
-		flag.Usage()
+		fs.Usage()
 		os.Exit(1)
 	}
 
@@ -213,12 +344,12 @@ func main() {
 		TargetURLs:         targets,
 		ExtraScopeHosts:    extraHosts,
 		ScopeKeywords:      scopeKeywords,
-		AllowSubdomains:    *allowSubs,
-		AllowOOSRedirects:  *allowOOSRedirects,
-		RawHeaders:         hdrs,
-		HeaderHosts:        splitCSV(*headerHosts),
-		AllowGlobalHeaders: *allowGlobalHeaders,
-		UserAgent:          *userAgent,
+		AllowSubdomains:    cfg.allowSubs,
+		AllowOOSRedirects:  cfg.allowOOSRedirects,
+		RawHeaders:         cfg.hdrs,
+		HeaderHosts:        splitCSV(cfg.headerHosts),
+		AllowGlobalHeaders: cfg.allowGlobalHeaders,
+		UserAgent:          cfg.userAgent,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
@@ -227,22 +358,22 @@ func main() {
 
 	cr, err := crawler.New(crawler.Config{
 		Policy:       pol,
-		Depth:        *depth,
-		Threads:      *threads,
-		RateLimit:    *rate,
-		Timeout:      *timeout,
+		Depth:        cfg.depth,
+		Threads:      cfg.threads,
+		RateLimit:    cfg.rate,
+		Timeout:      cfg.timeout,
 		MaxBodyBytes: maxBytes,
-		BaseURL:      *base,
+		BaseURL:      cfg.base,
 		Origin:       appOrigin,
-		Insecure:     *insecure,
-		ProxyURL:     *proxyURL,
-		SourceMaps:   *sourceMaps,
-		Robots:       *robots,
-		Probe:        *probe,
-		NoDedup:      *noDedup,
-		NoRedirects:  *noRedirects,
-		Silent:       *silent,
-		Verbose:      *verbose,
+		Insecure:     cfg.insecure,
+		ProxyURL:     cfg.proxyURL,
+		SourceMaps:   cfg.sourceMaps,
+		Robots:       cfg.robots,
+		Probe:        cfg.probe,
+		NoDedup:      cfg.noDedup,
+		NoRedirects:  cfg.noRedirects,
+		Silent:       cfg.silent,
+		Verbose:      cfg.verbose,
 		ErrWriter:    os.Stderr,
 	})
 	if err != nil {
@@ -257,14 +388,14 @@ func main() {
 	res := cr.Run(ctx, targets)
 
 	if err := output.Write(os.Stdout, res.RawPaths, res.Findings, output.Options{
-		Silent:      *silent,
-		JSONL:       *jsonl,
-		OutFile:     *outFile,
+		Silent:      cfg.silent,
+		JSONL:       cfg.jsonl,
+		OutFile:     cfg.outFile,
 		Categories:  cats,
 		MatchCodes:  matchCodes,
-		OnlyInScope: *onlyInScope,
-		ShowTags:    *tags,
-		Probed:      *probe,
+		OnlyInScope: cfg.onlyInScope,
+		ShowTags:    cfg.tags,
+		Probed:      cfg.probe,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 		os.Exit(1)
@@ -274,21 +405,21 @@ func main() {
 	if appOrigin != nil {
 		originStr = appOrigin.String()
 	}
-	inputDesc, label := describeInput(*one, *list, targets)
+	inputDesc, label := describeInput(cfg.one, cfg.list, targets)
 	rep := tree.Report{
 		Version:          Version,
 		GeneratedAt:      time.Now(),
 		InputDesc:        inputDesc,
 		ScopeHosts:       pol.ScopeHosts(),
 		Origin:           originStr,
-		MaxDepth:         *depth,
+		MaxDepth:         cfg.depth,
 		DepthReached:     res.DepthReached,
 		TotalBound:       len(res.Findings),
 		TotalCrawled:     res.TotalCrawled,
 		SkippedDuplicate: res.SkippedDuplicate,
 		Roots:            res.TreeRoots,
 	}
-	emitTree(rep, *treeFile, *outFile, label, *noTree, *printTree, *silent, entryFilter)
+	emitTree(rep, cfg.treeFile, cfg.outFile, label, cfg.noTree, cfg.printTree, cfg.silent, entryFilter)
 }
 
 func readTargets(one, list string, stdin *os.File) ([]string, error) {
@@ -334,7 +465,7 @@ func scanLines(r io.Reader) ([]string, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\uFEFF"))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -360,6 +491,9 @@ func splitCSV(raw string) []string {
 }
 
 func runOfflineFile(filePath, rawSrc, baseURL string, appOrigin *url.URL, maxBytes int64, pol *scope.Policy, stdin io.Reader) (crawler.RunResult, error) {
+	if norm, _, ok := scope.NormalizeTargetURL(rawSrc); ok {
+		rawSrc = norm
+	}
 	src, err := url.Parse(rawSrc)
 	if err != nil {
 		return crawler.RunResult{}, fmt.Errorf("invalid -src URL %q: %w", rawSrc, err)
@@ -496,8 +630,10 @@ func describeInput(one, list string, targets []string) (desc, label string) {
 	switch {
 	case strings.TrimSpace(one) != "" && list == "":
 		desc = "-u " + strings.TrimSpace(one)
-		if u, err := url.Parse(strings.TrimSpace(one)); err == nil && u.Hostname() != "" {
-			label = u.Hostname()
+		if norm, _, ok := scope.NormalizeTargetURL(one); ok {
+			if u, err := url.Parse(norm); err == nil && u.Hostname() != "" {
+				label = u.Hostname()
+			}
 		}
 	case list == "-":
 		desc = fmt.Sprintf("-l - (stdin, %d targets)", len(targets))
@@ -515,8 +651,10 @@ func describeInput(one, list string, targets []string) (desc, label string) {
 
 func hostFromFirst(targets []string, fallback string) string {
 	for _, t := range targets {
-		if u, err := url.Parse(strings.TrimSpace(t)); err == nil && u.Hostname() != "" {
-			return u.Hostname()
+		if norm, _, ok := scope.NormalizeTargetURL(t); ok {
+			if u, err := url.Parse(norm); err == nil && u.Hostname() != "" {
+				return u.Hostname()
+			}
 		}
 	}
 	return fallback

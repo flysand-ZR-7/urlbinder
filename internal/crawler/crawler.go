@@ -312,7 +312,9 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		robotsByOrigin   = make(map[string]*tree.Node)
 		originsForRobot  = make(map[string]bool)
 		warnedCDN        = make(map[string]bool)
+		normalizedBare   = 0
 		skippedTempl     = 0
+		skippedInvalid   = 0
 		skippedOOS       = 0
 		skippedDuplicate = 0
 		skippedEmpty     = 0
@@ -325,10 +327,19 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 	)
 
 	for _, raw := range seeds {
-		clean := binder.StripFragment(strings.TrimSpace(raw))
-		if clean == "" {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		norm, upgraded, ok := scope.NormalizeTargetURL(trimmed)
+		if !ok {
+			skippedInvalid++
+			if c.cfg.Verbose {
+				c.logErr("[!] skipping invalid target: %s\n", raw)
+			}
+			continue
+		}
+		clean := binder.StripFragment(norm)
 		if filter.HasTemplatePlaceholder(clean) {
 			skippedTempl++
 			continue
@@ -337,9 +348,12 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 		if err != nil || !c.cfg.Policy.InScope(u) {
 			skippedOOS++
 			if c.cfg.Verbose {
-				c.logErr("[!] skipping out-of-scope or invalid target: %s\n", raw)
+				c.logErr("[!] skipping out-of-scope target: %s\n", raw)
 			}
 			continue
+		}
+		if upgraded {
+			normalizedBare++
 		}
 		if c.cfg.Origin == nil && !warnedCDN[u.Host] && binder.LooksLikeCDNHost(u.Hostname()) {
 			warnedCDN[u.Host] = true
@@ -380,14 +394,20 @@ func (c *Crawler) Run(ctx context.Context, seeds []string) RunResult {
 			}
 		}
 	}
+	if normalizedBare > 0 {
+		c.logErr("[*] normalized %d bare host/subdomain seeds (defaulting to https://)\n", normalizedBare)
+	}
 	if skippedTempl > 0 {
 		c.logErr("[*] skipped %d templated seed URLs containing unresolved placeholders ({param}/{slug}/[id]/:param)\n", skippedTempl)
+	}
+	if skippedInvalid > 0 {
+		c.logErr("[*] skipped %d invalid seed lines (use -v to inspect)\n", skippedInvalid)
 	}
 	if skippedOOS > 0 {
 		if kws := c.cfg.Policy.ScopeKeywords(); len(kws) > 0 {
 			c.logErr("[*] skipped %d out-of-scope seed URLs not matching --inscope (%s)\n", skippedOOS, strings.Join(kws, ", "))
 		} else {
-			c.logErr("[*] skipped %d invalid or out-of-scope seed URLs\n", skippedOOS)
+			c.logErr("[*] skipped %d out-of-scope seed URLs\n", skippedOOS)
 		}
 	}
 

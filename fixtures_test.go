@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -163,5 +164,50 @@ func TestOfflineFileMode(t *testing.T) {
 	}, nil)
 	if !strings.Contains(treeOut, "[depth 0 | offline]") || !strings.Contains(treeOut, "/api/trips -> https://target.tld/api/trips") {
 		t.Errorf("unexpected offline tree output:\n%s", treeOut)
+	}
+}
+
+func TestParseCLITreeFlagErgonomics(t *testing.T) {
+	// Bare -tree before -o must NOT swallow -o as the tree filename.
+	cfg, _, err := parseCLI([]string{"-l", "sub.txt", "-d", "2", "-sourcemaps", "-robots", "-tree", "-o", "urlbinder.txt"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLI(bare -tree before -o): %v", err)
+	}
+	if cfg.list != "sub.txt" || cfg.depth != 2 || !cfg.sourceMaps || !cfg.robots {
+		t.Errorf("unexpected parsed flags: %+v", cfg)
+	}
+	if cfg.outFile != "urlbinder.txt" {
+		t.Errorf("outFile = %q, want urlbinder.txt", cfg.outFile)
+	}
+	if cfg.treeFile != "" || cfg.noTree {
+		t.Errorf("expected auto tree enabled (treeFile=%q, noTree=%v)", cfg.treeFile, cfg.noTree)
+	}
+
+	// Explicit -tree <file> still sets custom path.
+	cfgCustom, _, err := parseCLI([]string{"-l", "sub.txt", "-tree", "custom.tree.log", "-o", "urlbinder.txt"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLI(-tree custom.tree.log): %v", err)
+	}
+	if cfgCustom.treeFile != "custom.tree.log" || cfgCustom.outFile != "urlbinder.txt" {
+		t.Errorf("got treeFile=%q outFile=%q, want custom.tree.log / urlbinder.txt", cfgCustom.treeFile, cfgCustom.outFile)
+	}
+
+	// Bare -tree at end of command works cleanly.
+	cfgEnd, _, err := parseCLI([]string{"-l", "sub.txt", "-o", "urlbinder.txt", "-tree"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLI(trailing -tree): %v", err)
+	}
+	if cfgEnd.treeFile != "" || cfgEnd.noTree || cfgEnd.outFile != "urlbinder.txt" {
+		t.Errorf("unexpected trailing -tree state: treeFile=%q noTree=%v outFile=%q", cfgEnd.treeFile, cfgEnd.noTree, cfgEnd.outFile)
+	}
+
+	// Missing -o filename (followed by another flag) must fail fast instead of writing file named "-v".
+	if _, _, err := parseCLI([]string{"-l", "sub.txt", "-o", "-v"}, io.Discard); err == nil {
+		t.Errorf("expected error when -o is given another flag as filename")
+	}
+
+	// Unexpected stray positional arguments must fail fast.
+	if _, _, err := parseCLI([]string{"-l", "sub.txt", "stray.txt"}, io.Discard); err == nil {
+		t.Errorf("expected error on unexpected positional argument")
 	}
 }

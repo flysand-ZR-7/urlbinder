@@ -365,3 +365,47 @@ func TestCrawlerDeduplicatesIdenticalBodiesRedirectTargetsAndSkipsNon200Media(t 
 		}
 	}
 }
+
+func TestCrawlerAcceptsBareHostSeeds(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body><script src="/assets/app.js"></script><a href="/api/v1/account">acct</a></body></html>`)
+	}))
+	defer srv.Close()
+
+	// Strip "https://" to simulate a bare subdomain/host line like subfinder's sub.txt.
+	bareHost := strings.TrimPrefix(srv.URL, "https://")
+
+	pol, err := scope.NewPolicy(scope.Config{
+		TargetURLs: []string{bareHost},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy(bareHost): %v", err)
+	}
+
+	cr, err := New(Config{
+		Policy:   pol,
+		Depth:    0,
+		Threads:  2,
+		Insecure: true,
+		Silent:   true,
+	})
+	if err != nil {
+		t.Fatalf("crawler.New: %v", err)
+	}
+	defer cr.Close()
+
+	res := cr.Run(context.Background(), []string{bareHost, "*.wildcard.invalid", "not a url"})
+	if res.TotalCrawled != 1 {
+		t.Fatalf("TotalCrawled = %d, want 1", res.TotalCrawled)
+	}
+	urls := make([]string, 0, len(res.Findings))
+	for _, f := range res.Findings {
+		urls = append(urls, f.URL)
+	}
+	for _, want := range []string{srv.URL + "/assets/app.js", srv.URL + "/api/v1/account"} {
+		if !slices.Contains(urls, want) {
+			t.Errorf("missing expected finding %q from bare host seed; got %v", want, urls)
+		}
+	}
+}

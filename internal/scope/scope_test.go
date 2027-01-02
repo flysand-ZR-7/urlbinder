@@ -216,3 +216,90 @@ func TestKeywordScopeLimit(t *testing.T) {
 		t.Fatalf("expected ErrOutOfScopeRedirect for non-keyword redirect host, got %v", err)
 	}
 }
+
+func TestNormalizeTargetURL(t *testing.T) {
+	valid := []struct {
+		in           string
+		wantURL      string
+		wantUpgraded bool
+	}{
+		{"https://api.etoro.com/v1/app.js", "https://api.etoro.com/v1/app.js", false},
+		{"http://localhost:8080/index.html", "http://localhost:8080/index.html", false},
+		{"api.etoro.com", "https://api.etoro.com", true},
+		{"api.etoro.com.", "https://api.etoro.com", true},
+		{"sub.etoro.com:8443", "https://sub.etoro.com:8443", true},
+		{"sub.etoro.com:80", "http://sub.etoro.com:80", true},
+		{"sub.etoro.com/assets/main.js", "https://sub.etoro.com/assets/main.js", true},
+		{"//cdn.etoro.com/app.js", "https://cdn.etoro.com/app.js", true},
+		{"127.0.0.1:8080", "https://127.0.0.1:8080", true},
+		{"[::1]:8080", "https://[::1]:8080", true},
+		{"notion.so", "https://notion.so", true},
+		{"bank.com.py", "https://bank.com.py", true},
+		{"https://api.etoro.com [200] [eToro]", "https://api.etoro.com", false},
+		{"[200] https://api.etoro.com/app.js", "https://api.etoro.com/app.js", false},
+		{"api.etoro.com [200]", "https://api.etoro.com", true},
+		{"api.etoro.com 200", "https://api.etoro.com", true},
+		{"\uFEFF\x1b[32mapi.etoro.com\x1b[0m", "https://api.etoro.com", true},
+	}
+
+	for _, tc := range valid {
+		got, upgraded, ok := NormalizeTargetURL(tc.in)
+		if !ok {
+			t.Errorf("NormalizeTargetURL(%q): got ok=false, want %q", tc.in, tc.wantURL)
+			continue
+		}
+		if got != tc.wantURL || upgraded != tc.wantUpgraded {
+			t.Errorf("NormalizeTargetURL(%q) = (%q, %v), want (%q, %v)", tc.in, got, upgraded, tc.wantURL, tc.wantUpgraded)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"# comment https://etoro.com",
+		"*.etoro.com",
+		"https://*.etoro.com",
+		"ftp://files.etoro.com",
+		"javascript:alert(1)",
+		"mailto:user@etoro.com",
+		"data:text/html,hi",
+		"/api/v1/users",
+		"./app.js",
+		"app.js",
+		"index.html",
+		"not a valid url",
+		"singleword",
+		"bad..etoro.com",
+		"etoro.com:99999",
+	}
+	for _, raw := range invalid {
+		if got, _, ok := NormalizeTargetURL(raw); ok {
+			t.Errorf("NormalizeTargetURL(%q) = %q (ok=true), want ok=false", raw, got)
+		}
+	}
+}
+
+func TestNewPolicyAcceptsBareSubdomains(t *testing.T) {
+	pol, err := NewPolicy(Config{
+		TargetURLs: []string{
+			"api.etoro.com",
+			"cdn.etoro.com:8443",
+			"legacy.etoro.com:80",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy(bare): %v", err)
+	}
+	for _, u := range []string{
+		"https://api.etoro.com/v1/users",
+		"https://cdn.etoro.com:8443/app.js",
+		"http://legacy.etoro.com/index.html",
+	} {
+		if !pol.InScope(mustURL(t, u)) {
+			t.Errorf("expected %q to be in scope", u)
+		}
+	}
+	if pol.InScope(mustURL(t, "https://other.tld/x")) {
+		t.Error("foreign host should stay out of scope")
+	}
+}

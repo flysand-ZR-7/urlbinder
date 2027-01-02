@@ -6,8 +6,10 @@ package scope
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/flysand-ZR-7/urlbinder/internal/binder"
@@ -91,7 +93,11 @@ func NewPolicy(cfg Config) (*Policy, error) {
 
 	initialHosts := make(map[string]bool)
 	for _, raw := range cfg.TargetURLs {
-		u, err := url.Parse(strings.TrimSpace(raw))
+		norm, _, ok := NormalizeTargetURL(raw)
+		if !ok {
+			continue
+		}
+		u, err := url.Parse(norm)
 		if err != nil || !isWebScheme(u.Scheme) || u.Host == "" {
 			continue
 		}
@@ -395,4 +401,244 @@ func stripPort(hostPort string) string {
 		return hostPort[:idx]
 	}
 	return hostPort
+}
+
+var nonHostFileExts = map[string]bool{
+	"js": true, "mjs": true, "cjs": true, "ts": true, "tsx": true, "jsx": true,
+	"css": true, "scss": true, "less": true, "map": true,
+	"html": true, "htm": true, "xhtml": true, "xml": true, "svg": true,
+	"json": true, "jsonl": true, "yaml": true, "yml": true, "toml": true, "ini": true,
+	"txt": true, "log": true, "csv": true, "pdf": true,
+	"png": true, "jpg": true, "jpeg": true, "gif": true, "webp": true, "ico": true,
+	"woff": true, "woff2": true, "ttf": true, "eot": true, "otf": true,
+	"gz": true, "tar": true, "tgz": true, "rar": true, "7z": true,
+	"php": true, "asp": true, "aspx": true, "jsp": true, "cgi": true,
+	"rb": true, "go": true, "java": true, "class": true, "jar": true,
+	"wasm": true, "exe": true, "dll": true, "bak": true, "tmp": true,
+}
+
+// NormalizeTargetURL normalizes a user-supplied target line (from -u, -l, or
+// stdin) into a canonical http(s) URL. Bare hostnames and subdomains (such as
+// subfinder output "api.target.tld", "sub.target.tld:8443", "host.tld/app.js",
+// or "//cdn.target.tld/a.js") default to https:// (or http:// when port :80 is
+// explicitly given). Whitespace-annotated tool lines (e.g. httpx output
+// "https://host.tld [200]" or "api.target.tld [200]") and ANSI color codes are
+// also cleaned automatically.
+//
+// Returns (normalizedURL, upgradedBareHost, ok).
+func NormalizeTargetURL(raw string) (string, bool, bool) {
+	token, ok := extractTargetToken(raw)
+	if !ok {
+		return "", false, false
+	}
+
+	// Already has an explicit scheme (e.g. https://, http://, ftp://).
+	if strings.Contains(token, "://") {
+		u, err := url.Parse(token)
+		if err != nil || !isWebScheme(u.Scheme) || u.Host == "" {
+			return "", false, false
+		}
+		if strings.Contains(u.Hostname(), "*") {
+			return "", false, false
+		}
+		return token, false, true
+	}
+
+	// Scheme-relative URL: //cdn.target.tld/app.js
+	if strings.HasPrefix(token, "//") {
+		cand := "https:" + token
+		u, err := url.Parse(cand)
+		if err != nil || u.Host == "" || !isValidBareHost(u.Hostname()) {
+			return "", false, false
+		}
+		return cand, true, true
+	}
+
+	// Reject relative paths like /api/v1, ./app.js, ../foo.
+	if strings.HasPrefix(token, "/") || strings.HasPrefix(token, ".") {
+		return "", false, false
+	}
+
+	// Trim a single trailing DNS root dot on bare hostnames (e.g. "api.etoro.com.").
+	if !strings.ContainsAny(token, "/?#") && strings.HasSuffix(token, ".") && !strings.HasSuffix(token, "..") {
+		token = strings.TrimSuffix(token, ".")
+	}
+
+	authority := token
+	if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+		authority = authority[:idx]
+	}
+	if authority == "" {
+		return "", false, false
+	}
+
+	scheme := "https"
+	if strings.HasPrefix(authority, "[") {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx <= 1 {
+			return "", false, false
+		}
+		rest := authority[closeIdx+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", false, false
+			}
+			portStr := rest[1:]
+			if !isValidPort(portStr) {
+				return "", false, false
+			}
+			if portStr == "80" {
+				scheme = "http"
+			}
+		}
+	} else if colon := strings.IndexByte(authority, ':'); colon >= 0 {
+		// Reject non-web schemes such as javascript:alert(1), mailto:a@b, data:text/html.
+		portStr := authority[colon+1:]
+		if !isValidPort(portStr) {
+			return "", false, false
+		}
+		if portStr == "80" {
+			scheme = "http"
+		}
+	}
+
+	cand := scheme + "://" + token
+	u, err := url.Parse(cand)
+	if err != nil || u.Host == "" || !isValidBareHost(u.Hostname()) {
+		return "", false, false
+	}
+	return cand, true, true
+}
+
+func extractTargetToken(s string) (string, bool) {
+	s = strings.TrimSpace(stripANSI(strings.TrimPrefix(s, "\uFEFF")))
+	if s == "" || strings.HasPrefix(s, "#") {
+		return "", false
+	}
+	if !strings.ContainsAny(s, " \t") {
+		return s, true
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return "", false
+	}
+	for _, f := range fields {
+		if hasWebSchemePrefix(f) {
+			return f, true
+		}
+	}
+	if len(fields) >= 2 && looksLikeToolAnnotation(fields[1]) {
+		return fields[0], true
+	}
+	return "", false
+}
+
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == '?') {
+				j++
+			}
+			if j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+				i = j
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hasWebSchemePrefix(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func looksLikeToolAnnotation(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if tok[0] == '[' || tok[0] == '(' {
+		return true
+	}
+	return len(tok) == 3 && tok[0] >= '1' && tok[0] <= '5' &&
+		tok[1] >= '0' && tok[1] <= '9' && tok[2] >= '0' && tok[2] <= '9'
+}
+
+func isValidPort(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func isValidBareHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 || len(tld) > 63 {
+		return false
+	}
+	if nonHostFileExts[tld] {
+		return false
+	}
+	if strings.HasPrefix(tld, "xn--") {
+		if len(tld) <= 4 {
+			return false
+		}
+		for i := 4; i < len(tld); i++ {
+			c := tld[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	} else {
+		for i := 0; i < len(tld); i++ {
+			if tld[i] < 'a' || tld[i] > 'z' {
+				return false
+			}
+		}
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }

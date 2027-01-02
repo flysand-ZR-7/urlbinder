@@ -81,8 +81,8 @@ urlbinder -l all_urls.txt --inscope groww,assets -d 2 -o groww_bound.txt
 # CDN-hosted JS bundle (e.g. Next.js on assets/cdn host): bind app/API routes to main origin & show only live endpoints
 urlbinder -u https://assets.target.tld/_next/static/chunks/main.js -origin https://target.tld -d 2 -probe -mc 200,201,301,302,401,403
 
-# Target list with recursive JS crawl (depth 2), source maps, and robots/sitemap
-urlbinder -l urls.txt -d 2 -sourcemaps -robots -o bound.txt
+# Target list (full URLs, bare subdomains from subfinder/amass, or httpx output) with recursive JS crawl, source maps, and robots/sitemap
+urlbinder -l sub.txt -d 2 -sourcemaps -robots -o bound.txt
 
 # Authenticated scan with host-bound session cookie (never leaks to other hosts)
 urlbinder -u https://target.tld/app/index.html -d 2 -rl 5 -H "Cookie: session=..."
@@ -106,12 +106,12 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 
 | Flag | Default | Description |
 |---|---|---|
-| `-u` | `""` | Single target URL (JS or HTML) |
-| `-l` | `""` | File with one URL per line (`-` for stdin) |
+| `-u` | `""` | Single target URL or bare hostname (JS or HTML; bare hosts default to `https://`) |
+| `-l` | `""` | File with one URL, bare subdomain/hostname, or `httpx`-annotated line per line (`-` for stdin) |
 | `-f` | `""` | Parse a local JS/HTML/`.map`/`robots.txt`/`sitemap.xml` file offline (`-` for stdin) |
 | `-src` | `""` | Original source URL for binding paths extracted from `-f` |
 | `-o` | `""` | Save output to file (`0600` permissions); also derives `<output>.tree.log` automatically |
-| `-tree` | auto | Custom path for the discovery tree log file (auto-created on every run by default) |
+| `-tree` | auto | Custom path for the discovery tree log file (auto-created on every run; passing bare `-tree` keeps the auto filename without consuming the next flag) |
 | `-no-tree` | `false` | Disable automatic discovery tree log file creation |
 | `-print-tree` | `false` | Also print the discovery tree directly to stdout |
 | `-d` | `0` | Follow discovered in-scope JS N levels deep |
@@ -152,7 +152,7 @@ urlbinder -u https://target.tld/ -d 1 -proxy http://127.0.0.1:8080 -k
 Every `urlbinder` run (`-u`, `-l`, `stdin`, or offline `-f`) automatically writes a structured `.tree.log` file (named `<output>.tree.log` when `-o` is set, or `urlbinder_<host>_<timestamp>.tree.log` otherwise; override with `-tree <path>`, print to terminal with `-print-tree`, or disable with `-no-tree`):
 
 ```text
-urlbinder v2.3.0 — Discovery Tree Log
+urlbinder v2.6.0 — Discovery Tree Log
 Generated : 2026-12-29T20:55:00+05:30
 Input     : -u https://target.tld/index.html
 Scope     : target.tld
